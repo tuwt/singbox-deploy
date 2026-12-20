@@ -11,8 +11,13 @@ set -euo pipefail
 # -----------------------
 # 彩色输出函数
 info() { echo -e "\033[1;34m[INFO]\033[0m $*"; }
+ok()   { printf '\033[1;32m[OK]\033[0m %s\n' "$*"; }
 warn() { echo -e "\033[1;33m[WARN]\033[0m $*"; }
 err()  { echo -e "\033[1;31m[ERR]\033[0m $*" >&2; }
+dim()  { printf '\033[2m%s\033[0m\n' "$*"; }
+hr()   { printf '\033[2m%s\033[0m\n' '--------------------------------------------------'; }
+section() { printf '\n\033[1;36m%s\033[0m\n' "$*"; hr; }
+pause_enter() { if [ -t 0 ]; then printf '\n'; read -r -p '按回车返回...' _ || true; fi; }
 
 # -----------------------
 # 检测系统类型
@@ -44,7 +49,8 @@ info "检测到系统: $OS (${OS_ID:-unknown})"
 # 检查 root 权限
 if [ "$(id -u)" != "0" ]; then
     err "此脚本需要 root 权限"
-    err "请使用: sudo bash -c \"\$(curl -fsSL ...)\" 或切换到 root 用户"
+    err "请先下载脚本再运行："
+    err "curl -fL https://raw.githubusercontent.com/tuwt/singbox-deploy/main/install-singbox.sh -o install-singbox.sh && sudo bash install-singbox.sh"
     exit 1
 fi
 
@@ -52,11 +58,11 @@ confirm() {
     local prompt="$1" default="${2:-n}" answer
     while :; do
         if [ "$default" = y ]; then
-            read -r -p "${prompt} [Y/n] " answer || return 1
-            case "$answer" in ''|[Yy]) return 0 ;; [Nn]) return 1 ;; esac
+            read -r -p "${prompt} [Y/n]：" answer || return 1
+            case "$answer" in ''|[Yy]|[Yy][Ee][Ss]) return 0 ;; [Nn]|[Nn][Oo]) return 1 ;; esac
         else
-            read -r -p "${prompt} [y/N] " answer || return 1
-            case "$answer" in [Yy]) return 0 ;; ''|[Nn]) return 1 ;; esac
+            read -r -p "${prompt} [y/N]：" answer || return 1
+            case "$answer" in [Yy]|[Yy][Ee][Ss]) return 0 ;; ''|[Nn]|[Nn][Oo]) return 1 ;; esac
         fi
         warn '请输入 y 或 n' >&2
     done
@@ -242,17 +248,21 @@ get_public_ip() {
 
 # 便于主安装、面板和线路机复用同一份就绪检查与基础校验。
 print_service_helpers() {
-    declare -f info warn err detect_os confirm with_config_lock atomic_mv valid_port valid_ss_ipv4 valid_ss_ipv6 valid_ip get_public_ip \
-        verify_sing_box_version fetch_official_package install_official_package alpine_installed_version fetch_alpine_package remember_alpine_package \
+    declare -f info ok warn err dim hr section pause_enter detect_os confirm with_config_lock atomic_mv valid_port valid_ss_ipv4 valid_ss_ipv6 valid_ip get_public_ip \
+        is_relay_deployment verify_sing_box_version fetch_official_package install_official_package alpine_installed_version fetch_alpine_package remember_alpine_package \
         configured_listeners check_candidate service_ctl service_is_active \
         service_pid listener_owned_by_service wait_service_ready setup_service restore_deployment
 }
 
+is_relay_deployment() {
+    [ -f "$CONFIG_PATH" ] && jq -e '
+        any(.outbounds[]?; .tag == "relay-out" and .type == "shadowsocks")
+    ' "$CONFIG_PATH" >/dev/null 2>&1
+}
+
 # 线路机使用独立的安装脚本。不要让主安装器覆盖已有的全量落地转发配置。
 require_direct_deployment() {
-    if [ -f "$CONFIG_PATH" ] && jq -e '
-        any(.outbounds[]?; .tag == "relay-out" and .type == "shadowsocks")
-    ' "$CONFIG_PATH" >/dev/null 2>&1; then
+    if is_relay_deployment; then
         err "检测到已配置落地机的线路机，本安装器不覆盖该配置，也不会询问 Google / Gemini 专用出口"
         return 1
     fi
@@ -298,6 +308,41 @@ supported_ss_exit_method() {
         2022-blake3-aes-128-gcm|2022-blake3-aes-256-gcm|2022-blake3-chacha20-poly1305|aes-128-gcm|aes-256-gcm|chacha20-ietf-poly1305) return 0 ;;
         *) return 1 ;;
     esac
+}
+
+choose_ss_method() {
+    local default="${1:-2022-blake3-aes-128-gcm}" choice i
+    local -a methods=(
+        "2022-blake3-aes-128-gcm"
+        "2022-blake3-aes-256-gcm"
+        "2022-blake3-chacha20-poly1305"
+        "aes-128-gcm"
+        "aes-256-gcm"
+        "chacha20-ietf-poly1305"
+    )
+    for i in "${!methods[@]}"; do
+        if [ "${methods[i]}" = "$default" ]; then
+            printf '  %d) %s [默认]\n' "$((i + 1))" "${methods[i]}" >&2
+        else
+            printf '  %d) %s\n' "$((i + 1))" "${methods[i]}" >&2
+        fi
+    done
+    while :; do
+        read -r -p "Shadowsocks 加密方式 [${default}]（输入编号或名称）：" choice || return 1
+        if [ -z "$choice" ]; then
+            printf '%s\n' "$default"
+            return 0
+        fi
+        if [[ "$choice" =~ ^[1-6]$ ]]; then
+            printf '%s\n' "${methods[choice - 1]}"
+            return 0
+        fi
+        if supported_ss_exit_method "$choice"; then
+            printf '%s\n' "$choice"
+            return 0
+        fi
+        warn "不支持该方式，请输入 1–6 或与出口服务器一致的加密方式" >&2
+    done
 }
 
 valid_ss_ipv4() {
@@ -468,37 +513,183 @@ parse_ss_exit_link() {
 prompt_ss_exit_details() {
     local host port method password
     while :; do
-        read -r -p "Shadowsocks 出口地址（域名或 IP）: " host || return 1
+        read -r -p "Shadowsocks 出口地址（域名或 IP）：" host || return 1
         case "$host" in \[*\]) host=${host:1:${#host}-2} ;; esac
         if valid_ss_exit_host "$host"; then break; fi
-        warn "请输入域名、IPv4 或 IPv6 地址，不要附带协议或端口"
+        warn "请输入域名、IPv4 或 IPv6 地址，不要附带协议或端口" >&2
     done
     while :; do
-        read -r -p "Shadowsocks 出口端口: " port || return 1
+        read -r -p "Shadowsocks 出口端口：" port || return 1
         if valid_port "$port"; then break; fi
-        warn "端口必须是 1–65535 之间的整数"
+        warn "端口必须是 1–65535 之间的整数" >&2
     done
-    info "支持 2022-blake3-aes-128-gcm、2022-blake3-aes-256-gcm、2022-blake3-chacha20-poly1305 及常用旧版 AEAD"
+    method=$(choose_ss_method "2022-blake3-aes-128-gcm") || return 1
     while :; do
-        read -r -p "Shadowsocks 加密方式 [2022-blake3-aes-128-gcm]: " method || return 1
-        method=${method:-2022-blake3-aes-128-gcm}
-        if supported_ss_exit_method "$method"; then break; fi
-        warn "不支持该方式，请输入与出口服务器一致的加密方式"
-    done
-    while :; do
-        if ! IFS= read -r -s -p "Shadowsocks 出口密码（不回显）: " password; then
-            printf '\n'
+        if ! IFS= read -r -s -p "Shadowsocks 出口密码（不回显）：" password; then
+            printf '\n' >&2
             return 1
         fi
-        printf '\n'
+        printf '\n' >&2
         if valid_ss_exit_password "$method" "$password"; then break; fi
-        warn "密码不能为空或包含无效 UTF-8；SS 2022 请填写对应长度的标准 Base64 密钥"
+        warn "密码不能为空或包含无效 UTF-8；SS 2022 请填写对应长度的标准 Base64 密钥" >&2
     done
     GOOGLE_GEMINI_HOST=$host
     GOOGLE_GEMINI_PORT=$port
     GOOGLE_GEMINI_METHOD=$method
     GOOGLE_GEMINI_PASSWORD=$password
 }
+
+# 快速 TCP 端口可达性检测（仅依赖 curl + awk，返回连接耗时毫秒数）。
+tcp_probe_host() {
+    local host="$1" port="$2" url_host tc
+    url_host=$host
+    case "$url_host" in
+        \[*\]) ;;
+        *:*) url_host="[$url_host]" ;;
+    esac
+    tc=$(curl -s --connect-timeout 3 --max-time 4 -o /dev/null -w '%{time_connect}' "http://${url_host}:${port}" 2>/dev/null || true)
+    awk -v t="$tc" 'BEGIN { if (t + 0 > 0) { printf "%d\n", int(t * 1000 + 0.5); exit 0 } exit 1 }'
+}
+
+# 校验单个分流 Shadowsocks 出口 JSON 文件（凭据不出现在命令行参数中）。
+probe_ss_exit() (
+    set +x
+    umask 077
+    local exit_file="$1" meta host port method ms tcp_ms probe_dir='' pid='' probe_port='' sockets='' ready=false
+    local resp='' code='' total='' i
+    meta=$(jq -r '[.server, (.server_port | tostring), .method] | @tsv' "$exit_file") || return 1
+    IFS=$'\t' read -r host port method <<< "$meta" || return 1
+
+    if ! command -v sing-box >/dev/null 2>&1; then
+        if tcp_ms=$(tcp_probe_host "$host" "$port"); then
+            ok "端口连通：${host}:${port} (${method}) · TCP ${tcp_ms}ms（尚未安装 sing-box，部署后将自动测试代理可用性）" >&2
+            return 0
+        else
+            warn "端口不可达：${host}:${port}（DNS 解析失败、端口未开放或被防火墙拦截）" >&2
+            return 1
+        fi
+    fi
+
+    cleanup_probe() {
+        if [ -n "${pid:-}" ] && kill -0 "$pid" 2>/dev/null; then
+            kill "$pid" 2>/dev/null || true
+            wait "$pid" 2>/dev/null || true
+        fi
+        if [ -n "${probe_dir:-}" ]; then
+            rm -rf -- "$probe_dir"
+        fi
+    }
+    trap cleanup_probe EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+
+    probe_dir=$(mktemp -d "${TMPDIR:-/tmp}/sb-probe.XXXXXX") || return 1
+    sockets=$(ss -H -lnt 2>/dev/null || true)
+    for ((i=0; i<50; i++)); do
+        probe_port=$(rand_port) || return 1
+        if ! awk -v p="$probe_port" '$4 ~ (":" p "$") { used=1 } END { exit !used }' <<< "$sockets"; then
+            break
+        fi
+        probe_port=''
+    done
+    if [ -z "$probe_port" ]; then
+        warn "未能分配临时探测端口" >&2
+        return 1
+    fi
+
+    jq -n --slurpfile out "$exit_file" --argjson port "$probe_port" '{
+        log: { level: "error" },
+        dns: { servers: [{ type: "local", tag: "system-dns" }], final: "system-dns" },
+        inbounds: [{ type: "socks", tag: "probe-in", listen: "127.0.0.1", listen_port: $port }],
+        outbounds: [($out[0] | .tag = "probe-out")],
+        route: { default_domain_resolver: "system-dns", final: "probe-out" }
+    }' > "$probe_dir/config.json" || return 1
+
+    if ! sing-box check -c "$probe_dir/config.json" >"$probe_dir/err.log" 2>&1; then
+        warn "临时探测配置校验失败（请检查加密方式或密钥格式）" >&2
+        return 1
+    fi
+
+    sing-box run -c "$probe_dir/config.json" >"$probe_dir/err.log" 2>&1 &
+    pid=$!
+
+    for ((i=0; i<15; i++)); do
+        if ! kill -0 "$pid" 2>/dev/null; then
+            warn "临时 sing-box 启动失败（请检查加密方式或密钥格式）：$(head -n 3 "$probe_dir/err.log" 2>/dev/null | tr '\n' ' ')" >&2
+            return 1
+        fi
+        if ss -H -lnt 2>/dev/null | awk -v p="$probe_port" '$4 ~ ("127\\.0\\.0\\.1:" p "$") { ok=1 } END { exit !ok }'; then
+            ready=true
+            break
+        fi
+        sleep 0.2 2>/dev/null || sleep 1
+    done
+
+    if ! $ready; then
+        warn "临时探测代理未在预期时间内就绪" >&2
+        return 1
+    fi
+
+    info "正在测试出口 ${host}:${port} 访问 Google..." >&2
+    resp=$(curl -sS --socks5-hostname "127.0.0.1:${probe_port}" \
+        --connect-timeout 5 --max-time 8 -o /dev/null -w '%{http_code} %{time_total}' \
+        'https://www.google.com/generate_204' 2>/dev/null || true)
+    read -r code total <<< "$resp" || true
+
+    if [[ "$code" = "204" || "$code" = "200" ]]; then
+        ms=$(awk -v t="$total" 'BEGIN { printf "%d\n", int(t * 1000 + 0.5) }')
+        ok "出口可用：${host}:${port} (${method}) · Google 连通 ${ms}ms" >&2
+        return 0
+    fi
+
+    if tcp_ms=$(tcp_probe_host "$host" "$port"); then
+        warn "出口 TCP 可达 (${tcp_ms}ms)，但代理访问 Google 失败（请检查加密方式、密码/SS-2022 密钥、系统时间偏差或出口网络）" >&2
+    else
+        warn "出口不可达：${host}:${port}（DNS 解析失败、端口未开放或被防火墙拦截）" >&2
+    fi
+    return 1
+)
+
+# 依次探测配置中所有已托管的 Google / Gemini Shadowsocks 出口。
+verify_all_gg_exits() (
+    set +x
+    umask 077
+    local config="$1" state="$2" tmp_dir exit_file tag label total=0 passed=0 failed=0
+    local -a tags=()
+    tmp_dir=$(mktemp -d "${TMPDIR:-/tmp}/sb-exits.XXXXXX") || return 1
+    trap 'rm -rf -- "$tmp_dir"' EXIT
+    while IFS= read -r tag; do
+        [ -n "$tag" ] || continue
+        tags+=("$tag")
+    done < <(jq -r '.outbounds[]? | select(.tag == "google-gemini-out" or ((.tag | type) == "string" and (.tag | startswith("gg-ss-")))) | .tag' "$config")
+    if (( ${#tags[@]} == 0 )); then
+        info "当前未配置任何 Google / Gemini 分流出口"
+        return 0
+    fi
+    section "测试 Google / Gemini 分流出口 (${#tags[@]} 个)"
+    exit_file="$tmp_dir/exit.json"
+    for tag in "${tags[@]}"; do
+        ((total+=1))
+        label=$(jq -r --arg tag "$tag" '.google.labels[$tag] // $tag' "$state" 2>/dev/null || printf '%s' "$tag")
+        printf '• %s (%s)\n' "$label" "$tag"
+        jq --arg tag "$tag" 'first(.outbounds[] | select(.tag == $tag))' "$config" > "$exit_file" || {
+            ((failed+=1))
+            continue
+        }
+        if probe_ss_exit "$exit_file"; then
+            ((passed+=1))
+        else
+            ((failed+=1))
+        fi
+    done
+    hr
+    if (( failed == 0 )); then
+        ok "出口检测完成：${passed}/${total} 可用"
+        return 0
+    fi
+    warn "出口检测完成：${passed}/${total} 可用，${failed} 个异常"
+    return 1
+)
 
 # -----------------------
 verify_sing_box_version() {
@@ -848,27 +1039,50 @@ gg_render() {
 
 gg_prompt_outbound() (
     set +x
-    local tag=$1 link GOOGLE_GEMINI_HOST GOOGLE_GEMINI_PORT GOOGLE_GEMINI_METHOD GOOGLE_GEMINI_PASSWORD
+    umask 077
+    local tag=$1 link action exit_tmp GOOGLE_GEMINI_HOST GOOGLE_GEMINI_PORT GOOGLE_GEMINI_METHOD GOOGLE_GEMINI_PASSWORD
     case "$tag" in
         google-gemini-out) ;;
         gg-ss-?*) ;;
         *) printf '%s\n' '无效的 Google / Gemini 出站名称' >&2; return 1 ;;
     esac
+    exit_tmp=$(mktemp "${TMPDIR:-/tmp}/sb-exit-input.XXXXXX") || return 1
+    trap 'rm -f -- "$exit_tmp"' EXIT
     while :; do
-        printf '%s' '粘贴 Shadowsocks 出口 ss:// 链接（不回显，留空手动填写）: ' >&2
-        if ! IFS= read -rs link; then printf '\n' >&2; return 1; fi
-        printf '\n' >&2
-        if [ -z "$link" ]; then
-            prompt_ss_exit_details >&2 || return 1
-            break
-        fi
-        if parse_ss_exit_link "$link" >&2; then break; fi
-        printf '%s\n' '未能解析该 SS 链接，请重试，或按回车手动填写' >&2
+        while :; do
+            printf '%s' '粘贴 Shadowsocks 出口 ss:// 链接（不回显，留空手动填写）：' >&2
+            if ! IFS= read -rs link; then printf '\n' >&2; return 1; fi
+            printf '\n' >&2
+            if [ -z "$link" ]; then
+                prompt_ss_exit_details >&2 || return 1
+                break
+            fi
+            if parse_ss_exit_link "$link" >&2; then break; fi
+            printf '%s\n' '未能解析该 SS 链接，请重试，或按回车手动填写' >&2
+        done
+        info "已识别出口：${GOOGLE_GEMINI_HOST}:${GOOGLE_GEMINI_PORT} (${GOOGLE_GEMINI_METHOD})" >&2
+        printf '%s' "$GOOGLE_GEMINI_PASSWORD" | jq -n --arg tag "$tag" --arg server "$GOOGLE_GEMINI_HOST" \
+            --argjson server_port "$GOOGLE_GEMINI_PORT" --arg method "$GOOGLE_GEMINI_METHOD" \
+            --rawfile password /dev/stdin \
+            '{type:"shadowsocks",tag:$tag,server:$server,server_port:$server_port,method:$method,password:$password}' \
+            > "$exit_tmp" || return 1
+        while :; do
+            if probe_ss_exit "$exit_tmp"; then
+                command cat -- "$exit_tmp"
+                return 0
+            fi
+            read -r -p '操作：[r] 重新填写（默认） / [t] 重试测试 / [f] 忽略并保留此出口：' action >&2 || return 1
+            case "$action" in
+                ''|[Rr]) break ;;
+                [Tt]) continue ;;
+                [Ff])
+                    warn '已跳过连通性校验，保留该出口配置' >&2
+                    command cat -- "$exit_tmp"
+                    return 0 ;;
+                *) warn '请输入 r、t 或 f' >&2 ;;
+            esac
+        done
     done
-    printf '%s' "$GOOGLE_GEMINI_PASSWORD" | jq -n --arg tag "$tag" --arg server "$GOOGLE_GEMINI_HOST" \
-        --argjson server_port "$GOOGLE_GEMINI_PORT" --arg method "$GOOGLE_GEMINI_METHOD" \
-        --rawfile password /dev/stdin \
-        '{type:"shadowsocks",tag:$tag,server:$server,server_port:$server_port,method:$method,password:$password}'
 )
 
 # 管理数据只保存显示信息和分流选择；凭据只在 sing-box 配置内。
@@ -995,12 +1209,7 @@ append_plan() {
             warn '实例名称无效或已存在'
         done
         if [ "$type" = shadowsocks ]; then
-            while :; do
-                read -r -p "SS 加密方式 [$method]：" choice || return 1
-                choice=${choice:-$method}
-                if supported_ss_exit_method "$choice"; then method="$choice"; break; fi
-                warn '不支持该 SS 加密方式'
-            done
+            method=$(choose_ss_method "$method") || return 1
         fi
         if [[ "$type" = vless || "$type" = anytls ]]; then
             while :; do
@@ -1020,16 +1229,18 @@ append_plan() {
 }
 
 plan_new_inbounds() {
-    local config="$1" plan="$2" choice mode=auto entry idx count n total valid
+    local config="$1" plan="$2" choice mode=auto raw entry idx count n total valid
     local -a types=(shadowsocks hysteria2 tuic vless anytls) entries counts
     printf '%s\n' '1) Shadowsocks  2) Hysteria2  3) TUIC  4) VLESS Reality  5) AnyTLS Reality'
     while :; do
-        read -r -a entries -p '选择协议（如 1 2 4x2，0 返回）：' || return 1
+        read -r -p '选择协议（如 1 2 4x2 或 1,3，0 返回）：' raw || return 2
+        raw=${raw//,/ }
+        read -r -a entries <<< "$raw"
         if [ -z "${entries[0]:-}" ]; then warn '请至少选择一种协议'; continue; fi
-        [ "${entries[*]}" != 0 ] || return 1
+        if [ "${#entries[@]}" -eq 1 ] && [ "${entries[0]}" = 0 ]; then return 2; fi
         counts=(0 0 0 0 0); total=0; valid=true
         for entry in "${entries[@]}"; do
-            if [[ ! "$entry" =~ ^([1-5])(x([1-9][0-9]?))?$ ]]; then valid=false; break; fi
+            if [[ ! "$entry" =~ ^([1-5])([xX]([1-9][0-9]?))?$ ]]; then valid=false; break; fi
             idx=$((BASH_REMATCH[1]-1)); count=${BASH_REMATCH[3]:-1}
             counts[idx]=$((counts[idx]+count)); total=$((total+count))
         done
@@ -1121,12 +1332,30 @@ assign_binding() {
 
 binding_overview() {
     jq -r --slurpfile s "$2" '
-      $s[0].google as $g | "SS 出口：" + (if ($g.labels | length) == 0 then "无" else ($g.labels | values | join("、")) end),
-      "默认出口：" + ($g.labels[$g.default] // "未设置"),
-      (.inbounds[]? | select(.tag) | .tag as $tag | ($g.bindings[$tag] // "off") as $m
-       | "  \($tag | @json) (\(.type), 端口 \(.listen_port // "-")) → " +
-          (if $m == "off" then "不分流/未托管" elif $m == "default" then "继承默认（" + ($g.labels[$g.default] // "未设置") + "）"
-           else ($g.labels[$m] // "出口缺失") end))' "$1"
+      def disp($t): if ($t | test("^[A-Za-z0-9._-]+$")) then $t else ($t | @json) end;
+      def pad($w): . as $v | if ($v | length) >= $w then $v + "  " else $v + (" " * ($w - ($v | length))) + "  " end;
+      def pad_hdr($w; $extra): . as $v | (($v | length) + $extra) as $dw
+        | if $dw >= $w then $v + "  " else $v + (" " * ($w - $dw)) + "  " end;
+      $s[0].google as $g
+      | [.inbounds[]? | select(.tag)] as $ins
+      | (if ($g.labels | length) == 0 then "Google / Gemini 分流：未启用（所有入站直连）"
+         else "SS 出口：" + ($g.labels | values | join("、")) + "   |   默认出口：" + ($g.labels[$g.default] // "未设置") end),
+        (if ($ins | length) == 0 then "（暂无入站）"
+         else
+           (([$ins[] | disp(.tag) | length] + [8]) | max) as $w_tag
+           | (([$ins[] | (.type // "-") | length] + [6]) | max) as $w_type
+           | (([$ins[] | (.listen_port // "-" | tostring) | length] + [5]) | max) as $w_port
+           | ("入站名称" | pad_hdr($w_tag; 4)) + ("协议" | pad_hdr($w_type; 2)) + ("端口" | pad_hdr($w_port; 2)) + "Google / Gemini 分流",
+             ("-" * ($w_tag + $w_type + $w_port + 26)),
+             ($ins[] | .tag as $tag | ($g.bindings[$tag] // "off") as $m
+               | (disp($tag) | pad($w_tag))
+                 + ((.type // "-") | pad($w_type))
+                 + ((.listen_port // "-" | tostring) | pad($w_port))
+                 + (if $m == "off" then "直连"
+                    elif $m == "default" then "继承默认 (" + ($g.labels[$g.default] // "未设置") + ")"
+                    else ($g.labels[$m] // "出口缺失") end))
+         end)
+    ' "$1"
 }
 
 choose_exit() {
@@ -1138,33 +1367,111 @@ choose_exit() {
         printf '  %d) %s\n' "$n" "${row#*$'\t'}" >&2
     done < <(jq -r '.google.labels|to_entries[]|[.key,.value]|@tsv' "$state")
     if ((n == 0)); then err '还没有 SS 出口，请先添加'; return 1; fi
-    if $allow_modes; then printf '  d) 继承默认  n) 不分流\n' >&2; fi
+    if $allow_modes; then printf '  d) 继承默认  n) 直连（不分流）\n' >&2; fi
     while :; do
-        read -r -p '选择出口 [回车取消]：' answer || return 1
-        case "$answer" in '') return 1 ;; d) if $allow_modes; then echo default; return; fi ;; n) if $allow_modes; then echo off; return; fi ;; esac
-        if [[ "$answer" =~ ^[1-9][0-9]{0,5}$ ]] && ((answer <= n)); then printf '%s\n' "${tags[answer-1]}"; return; fi
+        read -r -p '选择出口 [回车取消]：' answer || return 2
+        case "$answer" in
+            '') return 2 ;;
+            [Dd]) if $allow_modes; then echo default; return 0; fi ;;
+            [Nn]) if $allow_modes; then echo off; return 0; fi ;;
+        esac
+        if [[ "$answer" =~ ^[1-9][0-9]{0,5}$ ]] && ((answer <= n)); then printf '%s\n' "${tags[answer-1]}"; return 0; fi
         warn '请输入列表中的选项' >&2
     done
 }
 
 choose_inbound() {
-    local config="$1" type="${2:-}" answer row n=0
-    local -a entries=()
+    local config="$1" type="${2:-}" auto_single="${3:-false}" answer row n=0
+    local -a entries=() labels=()
     while IFS= read -r row; do
         entries[n]="${row%%$'\t'*}"
+        labels[n]="${row#*$'\t'}"
         ((n+=1))
-        printf '  %d) %s\n' "$n" "${row#*$'\t'}" >&2
-    done < <(jq -r --arg type "$type" '.inbounds[]? | select(.tag and ($type == "" or .type == $type))
-        | (.tag|@json) + "\t" + "\(.tag|@json) · \(.type) · 端口 \(.listen_port // "-")"' "$config")
+    done < <(jq -r --arg type "$type" '
+        def disp($t): if ($t | test("^[A-Za-z0-9._-]+$")) then $t else ($t | @json) end;
+        .inbounds[]? | select(.tag and ($type == "" or .type == $type))
+        | (.tag|@json) + "\t" + "\(disp(.tag))  ·  \(.type)  ·  端口 \(.listen_port // "-")"' "$config")
     if ((n == 0)); then err '没有可选的入站'; return 1; fi
+    if $auto_single && ((n == 1)); then
+        info "已自动选择唯一入站：${labels[0]}" >&2
+        jq -r '.' <<< "${entries[0]}"
+        return $?
+    fi
+    local i
+    for i in "${!labels[@]}"; do
+        printf '  %d) %s\n' "$((i + 1))" "${labels[i]}" >&2
+    done
     while :; do
-        read -r -p '选择入站 [回车取消]：' answer || return 1
-        [ -n "$answer" ] || return 1
+        read -r -p '选择入站 [回车取消]：' answer || return 2
+        [ -n "$answer" ] || return 2
         if [[ "$answer" =~ ^[1-9][0-9]{0,5}$ ]] && ((answer <= n)); then
             jq -r '.' <<< "${entries[answer-1]}"
             return $?
         fi
         warn '请输入列表中的编号' >&2
+    done
+}
+
+choose_inbounds_multi() {
+    local config="$1" state="${2:-}" answer raw row n=0 i tok idx valid
+    local -a entries=() labels=() tokens=() picked=() seen=()
+    if [ -n "$state" ]; then
+        while IFS= read -r row; do
+            entries[n]="${row%%$'\t'*}"
+            labels[n]="${row#*$'\t'}"
+            ((n+=1))
+        done < <(jq -r --slurpfile s "$state" '
+            def disp($t): if ($t | test("^[A-Za-z0-9._-]+$")) then $t else ($t | @json) end;
+            $s[0].google as $g
+            | .inbounds[]? | select(.tag) | .tag as $tag | ($g.bindings[$tag] // "off") as $m
+            | (if $m == "off" then "直连"
+               elif $m == "default" then "继承默认 (" + ($g.labels[$g.default] // "未设置") + ")"
+               else ($g.labels[$m] // "出口缺失") end) as $cur
+            | ($tag|@json) + "\t" + "\(disp($tag))  ·  \(.type)  ·  端口 \(.listen_port // "-")  ·  [\($cur)]"
+        ' "$config")
+    else
+        while IFS= read -r row; do
+            entries[n]="${row%%$'\t'*}"
+            labels[n]="${row#*$'\t'}"
+            ((n+=1))
+        done < <(jq -r '
+            def disp($t): if ($t | test("^[A-Za-z0-9._-]+$")) then $t else ($t | @json) end;
+            .inbounds[]? | select(.tag)
+            | (.tag|@json) + "\t" + "\(disp(.tag))  ·  \(.type)  ·  端口 \(.listen_port // "-")"' "$config")
+    fi
+    if ((n == 0)); then err '没有可选的入站'; return 1; fi
+    for i in "${!labels[@]}"; do
+        printf '  %d) %s\n' "$((i + 1))" "${labels[i]}" >&2
+    done
+    while :; do
+        read -r -p '选择入站（可多选，如 1 3 / 1,3 / all，0 或回车取消）：' raw || return 2
+        raw=${raw//,/ }
+        read -r -a tokens <<< "$raw"
+        if [ -z "${tokens[0]:-}" ]; then return 2; fi
+        if [ "${#tokens[@]}" -eq 1 ] && [ "${tokens[0]}" = 0 ]; then return 2; fi
+        picked=(); seen=(); valid=true
+        if [ "${#tokens[@]}" -eq 1 ] && [[ "${tokens[0]}" =~ ^([Aa]|[Aa][Ll][Ll])$ ]]; then
+            for ((i=0; i<n; i++)); do picked+=("$i"); done
+        else
+            for tok in "${tokens[@]}"; do
+                if [[ ! "$tok" =~ ^[1-9][0-9]{0,5}$ ]] || ((tok > n)); then
+                    valid=false
+                    break
+                fi
+                idx=$((tok - 1))
+                if [ -z "${seen[idx]:-}" ]; then
+                    seen[idx]=1
+                    picked+=("$idx")
+                fi
+            done
+        fi
+        if $valid && (( ${#picked[@]} > 0 )); then
+            for idx in "${picked[@]}"; do
+                jq -r '.' <<< "${entries[idx]}" || return 1
+            done
+            return 0
+        fi
+        warn '请输入列表中的编号（如 1 3 或 all）' >&2
     done
 }
 
@@ -1187,7 +1494,8 @@ add_named_exit() {
 }
 
 fresh_gg_wizard() {
-    local config="$1" state="$2" plan="$3" answer tag mode selection
+    local config="$1" state="$2" plan="$3" answer tag mode selection selected rc
+    local -a tags=()
     confirm '启用 Google / Gemini 分流？' || return 0
     while :; do
         add_named_exit "$config" "$state" || return 1
@@ -1195,8 +1503,12 @@ fresh_gg_wizard() {
     done
     if jq -e '.google.labels|length > 1' "$state" >/dev/null; then
         info '选择默认分流出口'
-        selection=$(choose_exit "$state") || return 1
-        jq --arg tag "$selection" '.google.default=$tag' "$state" > "$state.next" && atomic_mv "$state.next" "$state" || return 1
+        rc=0; selection=$(choose_exit "$state") || rc=$?
+        if ((rc == 0)); then
+            jq --arg tag "$selection" '.google.default=$tag' "$state" > "$state.next" && atomic_mv "$state.next" "$state" || return 1
+        elif ((rc != 2)); then
+            return 1
+        fi
     fi
     jq --slurpfile p "$plan" '.google.bindings=($p[0]|map({key:.tag,value:"default"})|from_entries)' \
         "$state" > "$state.next" && atomic_mv "$state.next" "$state" || return 1
@@ -1206,9 +1518,23 @@ fresh_gg_wizard() {
             '') break ;;
             [Ee])
                 jq --slurpfile p "$plan" '.inbounds=($p[0]|map({tag,type,listen_port:.port}))' "$config" > "$config.preview" || return 1
-                while tag=$(choose_inbound "$config.preview"); do
-                    mode=$(choose_exit "$state" true) || continue
-                    assign_binding "$state" "$tag" "$mode" || return 1
+                while :; do
+                    rc=0; selected=$(choose_inbounds_multi "$config.preview" "$state") || rc=$?
+                    if ((rc == 2)); then break; fi
+                    if ((rc != 0)); then return 1; fi
+                    tags=()
+                    while IFS= read -r tag; do
+                        [ -n "$tag" ] || continue
+                        tags+=("$tag")
+                    done <<< "$selected"
+                    rc=0; mode=$(choose_exit "$state" true) || rc=$?
+                    if ((rc == 2)); then info '已取消本次修改'; continue; fi
+                    if ((rc != 0)); then return 1; fi
+                    for tag in "${tags[@]}"; do
+                        assign_binding "$state" "$tag" "$mode" || return 1
+                    done
+                    ok "已更新 ${#tags[@]} 个入站的分流绑定"
+                    confirm '继续修改其他入站？' || break
                 done
                 break ;;
             *) warn '无效输入：请直接回车或输入 e' ;;
@@ -1226,9 +1552,23 @@ create_config() (
     atomic_mv "$config.next" "$CONFIG_PATH" && atomic_mv "$state" "$path"
 )
 
+prompt_display_meta() {
+    local suffix host
+    read -r -p '节点名称后缀 [无]：' suffix || return 1
+    if [ -n "$suffix" ]; then suffix="-${suffix#-}"; fi
+    while :; do
+        read -r -p '节点连接域名或 IP [自动检测]：' host || return 1
+        case "$host" in \[*\]) host=${host:1:${#host}-2} ;; esac
+        if [ -z "$host" ] || valid_ss_exit_host "$host"; then break; fi
+        warn '请输入有效域名、IPv4 或 IPv6 地址'
+    done
+    META_HOST=$host
+    META_SUFFIX=$suffix
+}
+
 prepare_fresh_configuration() (
     umask 077
-    local expected="$1" current host suffix preview FRESH_WORK need_cert=false
+    local expected="$1" current META_HOST='' META_SUFFIX='' preview FRESH_WORK need_cert=false action rc
     if [ "$expected" = new ]; then
         if [ -e "$CONFIG_PATH" ] || [ -L "$CONFIG_PATH" ]; then err '已出现现有配置，请重新运行'; return 1; fi
     else
@@ -1242,35 +1582,111 @@ prepare_fresh_configuration() (
     jq -n '{log:{level:"info",timestamp:true},ntp:{enabled:true,server:"time.apple.com",server_port:123,interval:"30m"},inbounds:[],outbounds:[{type:"direct",tag:"direct-out"}]}' \
         > "$FRESH_WORK/config.json" || return 1
     printf '[]\n' > "$FRESH_WORK/plan.json" || return 1
-    plan_new_inbounds "$FRESH_WORK/config.json" "$FRESH_WORK/plan.json" || return 1
-    read -r -p '节点名称后缀 [无]：' suffix || return 1
-    if [ -n "$suffix" ]; then suffix="-${suffix#-}"; fi
-    while :; do
-        read -r -p '节点连接域名或 IP [自动检测]：' host || return 1
-        case "$host" in \[*\]) host=${host:1:${#host}-2} ;; esac
-        if [ -z "$host" ] || valid_ss_exit_host "$host"; then break; fi
-        warn '请输入有效域名、IPv4 或 IPv6 地址'
-    done
-    jq -n --arg host "$host" --arg suffix "$suffix" '{host:$host,suffix:$suffix,nodes:{},google:{default:"",bindings:{},labels:{}}}' \
+
+    section '[1/4] 选择入站协议与端口'
+    rc=0; plan_new_inbounds "$FRESH_WORK/config.json" "$FRESH_WORK/plan.json" || rc=$?
+    if ((rc == 2)); then info '已取消部署'; return 0; fi
+    if ((rc != 0)); then return 1; fi
+
+    section '[2/4] 节点名称后缀与连接地址'
+    prompt_display_meta || return 1
+    jq -n --arg host "$META_HOST" --arg suffix "$META_SUFFIX" '{host:$host,suffix:$suffix,nodes:{},google:{default:"",bindings:{},labels:{}}}' \
         > "$FRESH_WORK/state.json" || return 1
+
+    section '[3/4] Google / Gemini 分流'
     fresh_gg_wizard "$FRESH_WORK/config.json" "$FRESH_WORK/state.json" "$FRESH_WORK/plan.json" || return 1
+
     preview="$FRESH_WORK/preview.json"
-    jq '{inbounds:map({tag,type,listen_port:.port})}' "$FRESH_WORK/plan.json" > "$preview" || return 1
-    binding_overview "$preview" "$FRESH_WORK/state.json" || return 1
-    if [ "$expected" != new ]; then warn '本次为全量重建：旧入站和分流将被替换，旧配置会保留在备份目录'; fi
-    confirm '确认应用？' || return 0
+    while :; do
+        section '[4/4] 部署预览与确认'
+        jq '{inbounds:map({tag,type,listen_port:.port})}' "$FRESH_WORK/plan.json" > "$preview" || return 1
+        printf '连接地址：%s   |   节点后缀：%s\n' "${META_HOST:-自动检测}" "${META_SUFFIX:-无}"
+        hr
+        binding_overview "$preview" "$FRESH_WORK/state.json" || return 1
+        if [ "$expected" != new ]; then
+            printf '\n'
+            warn '本次为全量重建：旧入站和分流将被替换，旧配置会保留在备份目录'
+            read -r -p '确认全量重建：[y] 立即重建 / [1] 重选入站 / [2] 修改域名后缀 / [3] 重配分流 / [回车/n] 放弃退出：' action || return 0
+            case "$action" in
+                [Yy]|[Yy][Ee][Ss]) break ;;
+                ''|[Nn]|[Nn][Oo]) info '已取消全量重建'; return 0 ;;
+                1) ;;
+                2) ;;
+                3) ;;
+                *) warn '请输入 y、1、2、3 或 n'; continue ;;
+            esac
+        else
+            printf '\n'
+            read -r -p '确认部署：[回车/y] 立即部署 / [1] 重选入站 / [2] 修改域名后缀 / [3] 重配分流 / [n] 放弃退出：' action || return 0
+            case "$action" in
+                ''|[Yy]|[Yy][Ee][Ss]) break ;;
+                [Nn]|[Nn][Oo]) info '已取消部署'; return 0 ;;
+                1) ;;
+                2) ;;
+                3) ;;
+                *) warn '请输入 y、1、2、3 或 n'; continue ;;
+            esac
+        fi
+        case "$action" in
+            1)
+                section '重新选择入站协议与端口'
+                printf '[]\n' > "$FRESH_WORK/plan.new.json" || return 1
+                rc=0; plan_new_inbounds "$FRESH_WORK/config.json" "$FRESH_WORK/plan.new.json" || rc=$?
+                if ((rc == 2)); then info '保留原入站选择'; continue; fi
+                if ((rc != 0)); then return 1; fi
+                atomic_mv "$FRESH_WORK/plan.new.json" "$FRESH_WORK/plan.json" || return 1
+                if jq -e '.google.default != ""' "$FRESH_WORK/state.json" >/dev/null; then
+                    jq --slurpfile p "$FRESH_WORK/plan.json" '.google.bindings=($p[0]|map({key:.tag,value:"default"})|from_entries)' \
+                        "$FRESH_WORK/state.json" > "$FRESH_WORK/state.next" && atomic_mv "$FRESH_WORK/state.next" "$FRESH_WORK/state.json" || return 1
+                    info '已将新入站同步绑定至默认分流出口；如需例外可再选 [3]'
+                fi ;;
+            2)
+                section '修改节点名称后缀与连接地址'
+                prompt_display_meta || return 1
+                jq --arg host "$META_HOST" --arg suffix "$META_SUFFIX" '.host=$host | .suffix=$suffix' \
+                    "$FRESH_WORK/state.json" > "$FRESH_WORK/state.next" && atomic_mv "$FRESH_WORK/state.next" "$FRESH_WORK/state.json" || return 1 ;;
+            3)
+                section '重新配置 Google / Gemini 分流'
+                jq '.outbounds |= map(select(.tag != "google-gemini-out" and (((.tag | type) != "string") or ((.tag | startswith("gg-ss-")) | not))))' \
+                    "$FRESH_WORK/config.json" > "$FRESH_WORK/config.next" && atomic_mv "$FRESH_WORK/config.next" "$FRESH_WORK/config.json" || return 1
+                jq '.google={default:"",bindings:{},labels:{}}' \
+                    "$FRESH_WORK/state.json" > "$FRESH_WORK/state.next" && atomic_mv "$FRESH_WORK/state.next" "$FRESH_WORK/state.json" || return 1
+                fresh_gg_wizard "$FRESH_WORK/config.json" "$FRESH_WORK/state.json" "$FRESH_WORK/plan.json" || return 1 ;;
+        esac
+    done
+
     if jq -e 'any(.[]; .type=="hysteria2" or .type=="tuic")' "$FRESH_WORK/plan.json" >/dev/null; then need_cert=true; fi
     deploy_config "$expected" "$need_cert" || return 1
     multi_save_uris "$CONFIG_PATH" "$(managed_state_path)" || warn '客户端链接未写入，请通过面板重试'
     publish_management_panel || return 1
-    info "部署完成！客户端链接已保存至 ${CONFIG_PATH%/*}/uris.txt，也可通过管理面板查看。"
+    if jq -e 'any(.outbounds[]?; .tag == "google-gemini-out" or ((.tag | type) == "string" and (.tag | startswith("gg-ss-"))))' "$CONFIG_PATH" >/dev/null; then
+        if ! verify_all_gg_exits "$CONFIG_PATH" "$(managed_state_path)"; then
+            warn '部分分流出口检测未通过，可运行 sb → Google / Gemini 分流 → 更新出口连接信息 修正'
+        fi
+    fi
+    ok "部署完成！客户端链接已保存至 ${CONFIG_PATH%/*}/uris.txt，也可运行 sb 管理。"
+    if [ -t 0 ] && [ -s "${CONFIG_PATH%/*}/uris.txt" ]; then
+        if confirm '立即显示客户端链接？' y; then
+            hr
+            command cat -- "${CONFIG_PATH%/*}/uris.txt"
+            hr
+            dim '提示：以上链接包含凭据，请勿公开分享。'
+        fi
+    fi
 )
 
 run_installer() {
     local choice expected=new
+    if [ ! -t 0 ]; then
+        err "检测到非交互终端（不支持通过管道直接运行）"
+        err "请先下载脚本再运行："
+        err "curl -fL https://raw.githubusercontent.com/tuwt/singbox-deploy/main/install-singbox.sh -o install-singbox.sh && sudo bash install-singbox.sh"
+        return 1
+    fi
     if [ -e "$CONFIG_PATH" ] || [ -L "$CONFIG_PATH" ]; then
-        printf '%s\n' '检测到已有配置：' '1) 新增入站（保留原节点和分流）' \
-            '2) 管理现有入站或 Google / Gemini 出口' '3) 全量重建（覆盖配置）' '0) 退出 [默认]'
+        section '检测到已有配置'
+        printf '%s\n' '  1) 新增入站（保留原节点和分流）' \
+            '  2) 管理现有入站或 Google / Gemini 出口' '  3) 全量重建（覆盖配置）' '  0) 退出 [默认]'
         while :; do
             read -r -p '选项 [0]：' choice || return 0
             case "$choice" in
@@ -1751,10 +2167,11 @@ write_panel_script() {
     printf '%s\n' '#!/usr/bin/env bash' '# tuwt/singbox-deploy 管理面板' 'set +x' || return 1
     declare -f uri_encode ss_uri_userinfo is_managed_panel \
         rand_port rand_pass rand_uuid valid_domain_name require_direct_deployment generate_cert \
-        supported_ss_exit_method valid_ss_exit_host ss_utf8_text valid_ss_exit_password decode_ss_percent decode_ss_base64 \
-        parse_ss_exit_link prompt_ss_exit_details _gg_json gg_load_legacy gg_assert_managed gg_render gg_prompt_outbound \
+        supported_ss_exit_method choose_ss_method valid_ss_exit_host ss_utf8_text valid_ss_exit_password decode_ss_percent decode_ss_base64 \
+        parse_ss_exit_link prompt_ss_exit_details tcp_probe_host probe_ss_exit verify_all_gg_exits \
+        _gg_json gg_load_legacy gg_assert_managed gg_render gg_prompt_outbound \
         managed_state_path load_managed_state plan_port_free choose_plan_port prompt_inbound_auth append_plan plan_new_inbounds \
-        realize_plan assign_binding binding_overview choose_exit choose_inbound add_named_exit \
+        realize_plan assign_binding binding_overview choose_exit choose_inbound choose_inbounds_multi add_named_exit \
         _multi_uri_legacy_public_key _multi_uri_records _multi_uri_render multi_uri_lines multi_save_uris || return 1
     print_service_helpers || return 1
     cat <<'SB_SCRIPT'
@@ -1774,17 +2191,183 @@ service_status() {
     if [ "$OS" = alpine ]; then service_ctl status; else systemctl status "$SERVICE_NAME" --no-pager; fi
 }
 
-# 查看URI
-action_view_uri() {
-    local relay_uri="${CONFIG_PATH%/*}/relay_uri.txt"
-    if [ -f "$relay_uri" ] && jq -e 'any(.outbounds[]?; .tag == "relay-out" and .type == "shadowsocks")' "$CONFIG_PATH" >/dev/null; then
+# 查看URI（可选传入单个入站 tag）
+action_view_uri() (
+    local target_tag="${1:-}" relay_uri="${CONFIG_PATH%/*}/relay_uri.txt" state
+    if [ -n "$target_tag" ]; then
+        if is_relay_deployment; then
+            if [ -f "$relay_uri" ]; then command cat -- "$relay_uri"; return $?; fi
+            err "未找到线路机链接文件: $relay_uri"
+            return 1
+        fi
+        umask 077
+        state=$(mktemp "${CONFIG_PATH%/*}/.links-state.XXXXXX") || return 1
+        trap 'rm -f -- "$state"' EXIT
+        load_managed_state "$CONFIG_PATH" "$state" && multi_uri_lines "$CONFIG_PATH" "$state" "$target_tag"
+        return $?
+    fi
+    if [ -f "$relay_uri" ] && is_relay_deployment; then
         command cat -- "$relay_uri"
         return $?
     fi
-    info "正在生成并显示 URI..."
-    generate_uris || { err "生成 URI 失败"; return 1; }
-    echo ""
+    info "正在生成并显示 URI..." >&2
+    generate_uris >/dev/null || { err "生成 URI 失败"; return 1; }
     command cat -- "$(dirname "$CONFIG_PATH")/uris.txt"
+)
+
+action_service_control() {
+    local choice
+    while :; do
+        section '服务控制'
+        if service_is_active; then
+            printf '当前状态：\033[1;32m运行中\033[0m\n'
+        else
+            printf '当前状态：\033[1;31m已停止\033[0m\n'
+        fi
+        hr
+        printf '%s\n' '  1) 重启服务' '  2) 启动服务' '  3) 停止服务' '  0) 返回'
+        read -r -p '选项 [0]：' choice || return 0
+        case "$choice" in
+            1) if with_config_lock service_restart; then ok '服务已重启，入站已就绪'; fi ;;
+            2) if with_config_lock service_start; then ok '服务已启动，入站已就绪'; fi ;;
+            3) if with_config_lock service_stop; then ok '服务已停止'; fi ;;
+            0|'') return 0 ;;
+            *) warn '无效选项' ;;
+        esac
+    done
+}
+
+action_view_logs() {
+    local follow="${1:-false}" logf
+    if [ "$OS" = alpine ]; then
+        if $follow; then
+            info '按 Ctrl+C 停止跟踪日志'
+            (trap '' INT; tail -n 50 -f /var/log/sing-box.err /var/log/sing-box.log 2>/dev/null || true)
+        else
+            for logf in /var/log/sing-box.err /var/log/sing-box.log; do
+                if [ -f "$logf" ]; then
+                    dim "--- ${logf} ---"
+                    tail -n 30 "$logf" || true
+                fi
+            done
+        fi
+    else
+        if $follow; then
+            info '按 Ctrl+C 停止跟踪日志'
+            (trap '' INT; journalctl -u "$SERVICE_NAME" -n 50 -f --no-pager || true)
+        else
+            journalctl -u "$SERVICE_NAME" -n 30 --no-pager || true
+        fi
+    fi
+}
+
+action_view_status_logs() {
+    local choice
+    section '服务状态与最近日志'
+    printf '配置文件：%s\n' "$CONFIG_PATH"
+    hr
+    service_status || true
+    printf '\n'
+    dim '最近日志（30 行）：'
+    action_view_logs false
+    if [ -t 0 ]; then
+        printf '\n'
+        read -r -p '[f] 实时跟踪日志 / [回车] 返回菜单：' choice || return 0
+        case "$choice" in
+            [Ff]) action_view_logs true ;;
+        esac
+    fi
+}
+
+action_edit_display_meta() (
+    require_direct_deployment || return 1
+    umask 077
+    local work state state_path cur_host cur_suffix new_host new_suffix input
+    work=$(mktemp -d "${CONFIG_PATH%/*}/.meta.XXXXXX") || return 1
+    trap 'rm -rf -- "$work"' EXIT
+    state="$work/state.json"
+    load_managed_state "$CONFIG_PATH" "$state" || return 1
+    cur_host=$(jq -r '.host // ""' "$state") || return 1
+    cur_suffix=$(jq -r '.suffix // ""' "$state") || return 1
+    section '修改连接域名与节点后缀'
+    printf '当前连接地址：%s\n' "${cur_host:-自动检测}"
+    printf '当前节点后缀：%s\n' "${cur_suffix:-无}"
+    dim '提示：留空保持不变；输入单个 - 可清空（连接地址恢复自动检测）。'
+    hr
+    new_host="$cur_host"
+    while :; do
+        read -r -p "新连接域名或 IP [${cur_host:-自动检测}]：" input || return 0
+        if [ -z "$input" ]; then break; fi
+        if [ "$input" = "-" ]; then new_host=""; break; fi
+        case "$input" in \[*\]) input=${input:1:${#input}-2} ;; esac
+        if valid_ss_exit_host "$input"; then new_host="$input"; break; fi
+        warn '请输入有效域名、IPv4 或 IPv6 地址'
+    done
+    new_suffix="$cur_suffix"
+    read -r -p "新节点名称后缀 [${cur_suffix:-无}]：" input || return 0
+    if [ "$input" = "-" ]; then
+        new_suffix=""
+    elif [ -n "$input" ]; then
+        new_suffix="-${input#-}"
+    fi
+    if [ "$new_host" = "$cur_host" ] && [ "$new_suffix" = "$cur_suffix" ]; then
+        info '未做任何修改'
+        return 0
+    fi
+    printf '连接地址：%s → %s\n' "${cur_host:-自动检测}" "${new_host:-自动检测}"
+    printf '节点后缀：%s → %s\n' "${cur_suffix:-无}" "${new_suffix:-无}"
+    confirm '保存并重新生成客户端链接（无需重启服务）？' y || return 0
+    jq --arg host "$new_host" --arg suffix "$new_suffix" '.host=$host | .suffix=$suffix' \
+        "$state" > "$state.next" && atomic_mv "$state.next" "$state" || return 1
+    state_path=$(managed_state_path) || return 1
+    chmod 600 "$state" && atomic_mv "$state" "$state_path" || return 1
+    multi_save_uris "$CONFIG_PATH" "$state_path" || warn '客户端链接未写入，请稍后重试'
+    ok '连接信息已更新（无需重启 sing-box）'
+)
+
+action_test_google_exits() (
+    require_direct_deployment || return 1
+    umask 077
+    local state
+    state=$(mktemp "${CONFIG_PATH%/*}/.test-state.XXXXXX") || return 1
+    trap 'rm -f -- "$state"' EXIT
+    load_managed_state "$CONFIG_PATH" "$state" || return 1
+    verify_all_gg_exits "$CONFIG_PATH" "$state"
+)
+
+render_panel_header() {
+    local ver='未安装' status_txt role_txt inbound_cnt=0 exit_cnt=0 gg_txt='未启用'
+    if command -v sing-box >/dev/null 2>&1; then
+        ver=$(sing-box version 2>/dev/null | awk 'NR==1{print $3}' || printf '未知')
+    fi
+    if service_is_active; then
+        status_txt='\033[1;32m运行中\033[0m'
+    else
+        status_txt='\033[1;31m已停止\033[0m'
+    fi
+    if [ -f "$CONFIG_PATH" ]; then
+        inbound_cnt=$(jq -r '(.inbounds // []) | length' "$CONFIG_PATH" 2>/dev/null || printf '0')
+    fi
+    if is_relay_deployment; then
+        role_txt='线路中转机'
+    else
+        role_txt='直出节点'
+        if [ -f "$CONFIG_PATH" ]; then
+            exit_cnt=$(jq -r '[.outbounds[]? | select(.tag == "google-gemini-out" or ((.tag | type) == "string" and (.tag | startswith("gg-ss-"))))] | length' "$CONFIG_PATH" 2>/dev/null || printf '0')
+        fi
+        if [ "$exit_cnt" -gt 0 ] 2>/dev/null; then
+            gg_txt="已启用 (${exit_cnt} 出口)"
+        fi
+    fi
+    printf '\n'
+    printf '\033[1;36m%s\033[0m\n' '=================================================='
+    printf '  \033[1mSing-box 管理面板\033[0m  ·  %s  ·  %b\n' "$ver" "$status_txt"
+    if [ "$role_txt" = '线路中转机' ]; then
+        printf '  角色：%s  |  入站：%s 个\n' "$role_txt" "$inbound_cnt"
+    else
+        printf '  角色：%s  |  入站：%s 个  |  分流：%s\n' "$role_txt" "$inbound_cnt" "$gg_txt"
+    fi
+    printf '\033[1;36m%s\033[0m\n' '=================================================='
 }
 
 # 配置、管理元数据和新证书在同一事务中发布（调用方持有配置锁）。
@@ -1842,169 +2425,245 @@ generate_uris() (
 action_manage_google() (
     require_direct_deployment || return 1
     umask 077
-    local work config state choice tag mode outbound old_label new_label changed=false NEW_EXIT
+    local work config state choice tag mode outbound selected rc changed=false confirm_default=y NEW_EXIT
+    local -a tags=()
     work=$(mktemp -d "${CONFIG_PATH%/*}/.manage.XXXXXX") || return 1
     trap 'rm -rf -- "$work"' EXIT
     config="$work/config.json"; state="$work/state.json"
-    cp -- "$CONFIG_PATH" "$config" && load_managed_state "$CONFIG_PATH" "$state" || return 1
-    binding_overview "$config" "$state" || return 1
-    printf '\n'
-    printf '%s\n' '1) 新增出口并绑定' '2) 仅新增出口' '3) 修改入站绑定（可连续选择）' \
-        '4) 设置默认出口' '5) 删除未被引用的出口' '6) 更新出口连接信息' '0) 返回'
     while :; do
-        read -r -p '选项 [0]：' choice || return 1
+        cp -- "$CONFIG_PATH" "$config" && load_managed_state "$CONFIG_PATH" "$state" || return 1
+        changed=false
+        confirm_default=y
+        section 'Google / Gemini 分流管理'
+        binding_overview "$config" "$state" || return 1
+        printf '\n'
+        printf '%s\n' '  1) 新增出口并绑定' '  2) 仅新增出口' '  3) 修改入站绑定（支持多选/all）' \
+            '  4) 设置默认出口' '  5) 删除未被引用的出口' '  6) 更新出口连接信息' '  7) 测试所有出口连通性' '  0) 返回'
+        read -r -p '选项 [0]：' choice || return 0
         case "$choice" in
-            1|2|3|4|5|6) break ;;
             0|'') return 0 ;;
-            *) warn '无效选项' ;;
+            7) verify_all_gg_exits "$config" "$state" || true; pause_enter; continue ;;
+            1|2|3|4|5|6) ;;
+            *) warn '无效选项'; continue ;;
         esac
+        if ! gg_assert_managed "$config" "$state"; then pause_enter; continue; fi
+        case "$choice" in
+            1|2)
+                if ! add_named_exit "$config" "$state"; then
+                    info '已取消新增出口'
+                    continue
+                fi
+                if [ "$choice" = 1 ]; then
+                    rc=0; selected=$(choose_inbounds_multi "$config" "$state") || rc=$?
+                    if ((rc == 2)); then info '已取消绑定，未修改配置'; continue; fi
+                    if ((rc != 0)); then continue; fi
+                    tags=()
+                    while IFS= read -r tag; do
+                        [ -n "$tag" ] || continue
+                        tags+=("$tag")
+                    done <<< "$selected"
+                    for tag in "${tags[@]}"; do
+                        assign_binding "$state" "$tag" "$NEW_EXIT" || return 1
+                    done
+                    info "将把 ${#tags[@]} 个入站绑定到新出口"
+                fi ;;
+            3)
+                while :; do
+                    rc=0; selected=$(choose_inbounds_multi "$config" "$state") || rc=$?
+                    if ((rc == 2)); then break; fi
+                    if ((rc != 0)); then return 1; fi
+                    tags=()
+                    while IFS= read -r tag; do
+                        [ -n "$tag" ] || continue
+                        tags+=("$tag")
+                    done <<< "$selected"
+                    rc=0; mode=$(choose_exit "$state" true) || rc=$?
+                    if ((rc == 2)); then info '已取消本次选择'; continue; fi
+                    if ((rc != 0)); then return 1; fi
+                    for tag in "${tags[@]}"; do
+                        assign_binding "$state" "$tag" "$mode" || return 1
+                    done
+                    changed=true
+                    ok "已暂存 ${#tags[@]} 个入站的分流修改"
+                    confirm '继续修改其他入站？' || break
+                done
+                if ! $changed; then continue; fi ;;
+            4)
+                rc=0; outbound=$(choose_exit "$state") || rc=$?
+                if ((rc == 2)); then continue; fi
+                if ((rc != 0)); then continue; fi
+                jq --arg id "$outbound" '.google.default=$id' "$state" > "$state.next" && atomic_mv "$state.next" "$state" || return 1 ;;
+            5)
+                confirm_default=n
+                rc=0; outbound=$(choose_exit "$state") || rc=$?
+                if ((rc == 2)); then continue; fi
+                if ((rc != 0)); then continue; fi
+                if ! jq -e --arg id "$outbound" '.google | all(.bindings[]; . != $id)' "$state" >/dev/null; then
+                    err '出口仍被入站直接引用，请先改绑或改为直连'; pause_enter; continue
+                fi
+                if jq -e --arg id "$outbound" '.google.default==$id and ((.google.labels | length)>1 or any(.google.bindings[]; .=="default"))' "$state" >/dev/null; then
+                    err '请先更换默认出口，或关闭所有继承该出口的入站'; pause_enter; continue
+                fi
+                jq --arg id "$outbound" 'del(.google.labels[$id]) | if .google.default == $id then .google.default="" else . end' \
+                    "$state" > "$state.next" && atomic_mv "$state.next" "$state" || return 1
+                jq --arg id "$outbound" 'del(.outbounds[]|select(.tag == $id))' "$config" > "$config.next" && atomic_mv "$config.next" "$config" || return 1 ;;
+            6)
+                rc=0; outbound=$(choose_exit "$state") || rc=$?
+                if ((rc == 2)); then continue; fi
+                if ((rc != 0)); then continue; fi
+                if ! gg_prompt_outbound "$outbound" > "$work/exit.json"; then
+                    info '已取消更新出口'
+                    continue
+                fi
+                jq --arg id "$outbound" --slurpfile exit "$work/exit.json" '.outbounds |= map(if .tag==$id then $exit[0] else . end)' \
+                    "$config" > "$config.next" && atomic_mv "$config.next" "$config" || return 1 ;;
+        esac
+        gg_render "$config" "$state" > "$work/rendered.json" || return 1
+        hr
+        binding_overview "$work/rendered.json" "$state" || return 1
+        info '入站端口、客户端凭据和链接不变'
+        if ! confirm '应用以上变更？' "$confirm_default"; then info '已取消'; continue; fi
+        if apply_panel_config "$work/rendered.json" "$state"; then
+            ok '分流配置已更新，服务已就绪'
+        else
+            pause_enter
+        fi
     done
-    gg_assert_managed "$config" "$state" || return 1
-    case "$choice" in
-        1|2)
-            add_named_exit "$config" "$state" || return 1
-            if [ "$choice" = 1 ]; then
-                tag=$(choose_inbound "$config") || return 1
-                old_label=$(jq -r --arg tag "$tag" '.google | (.bindings[$tag] // "off") as $id |
-                    if $id == "off" then "不分流" elif $id == "default" then "继承默认（" + .labels[.default] + "）" else .labels[$id] end' "$state") || return 1
-                new_label=$(jq -r --arg id "$NEW_EXIT" '.google.labels[$id]' "$state") || return 1
-                assign_binding "$state" "$tag" "$NEW_EXIT" || return 1
-                printf '新增出口：%s；%q 的分流：%s → %s\n' "$new_label" "$tag" "$old_label" "$new_label"
-            fi ;;
-        3)
-            while tag=$(choose_inbound "$config"); do
-                mode=$(choose_exit "$state" true) || continue
-                assign_binding "$state" "$tag" "$mode" || return 1
-                changed=true
-                confirm '继续修改其他入站？' || break
-            done
-            if ! $changed; then return 0; fi ;;
-        4)
-            outbound=$(choose_exit "$state") || return 1
-            jq --arg id "$outbound" '.google.default=$id' "$state" > "$state.next" && atomic_mv "$state.next" "$state" || return 1 ;;
-        5)
-            outbound=$(choose_exit "$state") || return 1
-            if ! jq -e --arg id "$outbound" '.google | all(.bindings[]; . != $id)' "$state" >/dev/null; then
-                err '出口仍被入站直接引用，请先改绑或关闭分流'; return 1
-            fi
-            if jq -e --arg id "$outbound" '.google.default==$id and ((.google.labels | length)>1 or any(.google.bindings[]; .=="default"))' "$state" >/dev/null; then
-                err '请先更换默认出口，或关闭所有继承该出口的入站'; return 1
-            fi
-            jq --arg id "$outbound" 'del(.google.labels[$id]) | if .google.default == $id then .google.default="" else . end' \
-                "$state" > "$state.next" && atomic_mv "$state.next" "$state" || return 1
-            jq --arg id "$outbound" 'del(.outbounds[]|select(.tag == $id))' "$config" > "$config.next" && atomic_mv "$config.next" "$config" || return 1 ;;
-        6)
-            outbound=$(choose_exit "$state") || return 1
-            gg_prompt_outbound "$outbound" > "$work/exit.json" || return 1
-            jq --arg id "$outbound" --slurpfile exit "$work/exit.json" '.outbounds |= map(if .tag==$id then $exit[0] else . end)' \
-                "$config" > "$config.next" && atomic_mv "$config.next" "$config" || return 1 ;;
-    esac
-    gg_render "$config" "$state" > "$work/rendered.json" || return 1
-    binding_overview "$work/rendered.json" "$state" || return 1
-    info '入站端口、客户端凭据和链接不变'
-    confirm '应用以上变更？' || return 0
-    apply_panel_config "$work/rendered.json" "$state" || return 1
-    info '分流配置已更新，服务已就绪（未验证远端 SS 连通性）'
 )
 
 action_manage_inbounds() (
     require_direct_deployment || return 1
     umask 077
-    local work config state plan mode choice tag type method sni port bound=false needs_cert=false
+    local work config state plan mode choice tag type method sni port bound=false needs_cert=false confirm_default=y rc
     mode="${1:-menu}"
     work=$(mktemp -d "${CONFIG_PATH%/*}/.inbounds.XXXXXX") || return 1
     trap 'rm -rf -- "$work"' EXIT
     config="$work/config.json"; state="$work/state.json"; plan="$work/plan.json"
-    cp -- "$CONFIG_PATH" "$config" && load_managed_state "$CONFIG_PATH" "$state" && printf '[]\n' > "$plan" || return 1
-    if [ "$mode" = menu ]; then
-        binding_overview "$config" "$state" || return 1
-        printf '\n'
-        printf '%s\n' '1) 新增入站' '2) 复制入站（新端口和凭据）' '3) 修改端口' '4) 删除入站' '5) 导出单个入站链接' '0) 返回'
-        while :; do
-            read -r -p '选项 [0]：' choice || return 1
+    while :; do
+        bound=false
+        needs_cert=false
+        confirm_default=y
+        cp -- "$CONFIG_PATH" "$config" && load_managed_state "$CONFIG_PATH" "$state" && printf '[]\n' > "$plan" || return 1
+        if [ "$mode" = menu ]; then
+            section '入站管理'
+            binding_overview "$config" "$state" || return 1
+            printf '\n'
+            printf '%s\n' '  1) 新增入站' '  2) 复制入站（新端口和凭据）' '  3) 修改端口' '  4) 删除入站' '  5) 导出单个入站链接' '  0) 返回'
+            read -r -p '选项 [0]：' choice || return 0
             case "$choice" in
-                1|2|3|4|5) break ;;
                 0|'') return 0 ;;
-                *) warn '无效选项' ;;
+                1|2|3|4|5) ;;
+                *) warn '无效选项'; continue ;;
             esac
-        done
-    else
-        choice=1
-    fi
-    case "$choice" in
-        1) plan_new_inbounds "$config" "$plan" || return 1 ;;
-        2)
-            tag=$(choose_inbound "$config") || return 1
-            local params
-            params=$(jq -er --arg tag "$tag" '.inbounds[] | select(.tag==$tag) | [.type, (.method // "2022-blake3-aes-128-gcm"), (.tls.server_name // "addons.mozilla.org")] | @tsv' "$config") || return 1
-            IFS=$'\t' read -r type method sni <<< "$params" || return 1
-            if ! jq -e --arg tag "$tag" '
-                [.inbounds[] | select(.tag==$tag)] | length == 1 and (.[0] |
-                  if .type=="shadowsocks" then ((.users // []) == [] and (.destinations // []) == [])
-                  elif .type=="vless" or .type=="anytls" then .tls.reality.enabled==true and (.users|length)==1
-                  elif .type=="hysteria2" or .type=="tuic" then .tls.enabled==true and (.users|length)==1
-                  else false end)
-            ' "$config" >/dev/null; then err '暂不支持复制此入站形态（需要单用户和受支持的协议配置）'; return 1; fi
-            if [ "$type" = shadowsocks ] && ! supported_ss_exit_method "$method"; then err '暂不支持复制该 SS 加密方式'; return 1; fi
-            append_plan "$config" "$plan" "$type" auto "$method" "$sni" || return 1
-            jq --arg tag "$tag" '.[0].copy_from=$tag' "$plan" > "$plan.next" && atomic_mv "$plan.next" "$plan" || return 1 ;;
-        3)
-            tag=$(choose_inbound "$config") || return 1
-            local old_port
-            params=$(jq -er --arg tag "$tag" 'first(.inbounds[]|select(.tag==$tag)) | select(.listen_port != null) | [.type, .listen_port] | @tsv' "$config") || {
-                err '该入站没有可修改的监听端口'; return 1
-            }
-            IFS=$'\t' read -r type old_port <<< "$params" || return 1
-            while :; do
-                read -r -p "新端口（当前 ${old_port}）[回车取消]：" port || return 1
-                if [ -z "$port" ] || [ "$port" = "$old_port" ]; then return 0; fi
-                if valid_port "$port" && plan_port_free "$config" "$plan" "$type" "$port"; then break; fi
-                warn '端口无效或已被同一传输协议占用'
-            done
-            printf '入站 %q 的端口：%s → %s\n' "$tag" "$old_port" "$port"
-            jq --arg tag "$tag" --argjson port "$port" '
-                if ([.inbounds[] | select(.tag==$tag)]|length) != 1 then error("duplicate inbound tag")
-                else (.inbounds[] | select(.tag==$tag)).listen_port=$port end
-            ' "$config" > "$config.next" && atomic_mv "$config.next" "$config" || return 1 ;;
-        4)
-            tag=$(choose_inbound "$config") || return 1
-            if jq -e --arg tag "$tag" 'any(.inbounds[] | select(.tag==$tag); .listen_port == null) or (.inbounds|length)<2' "$config" >/dev/null; then
-                err '不可删除非监听入站或最后一个入站'; return 1
-            fi
-            if jq -e --arg tag "$tag" '.google.bindings | has($tag)' "$state" >/dev/null; then
-                gg_assert_managed "$config" "$state" || return 1
-                assign_binding "$state" "$tag" off || return 1
-                bound=true
-            elif jq -e --arg tag "$tag" 'del(.inbounds) | any(.. | strings; . == $tag)' "$config" >/dev/null; then
-                err '入站被现有配置引用，请先处理相关规则'; return 1
-            fi
-            jq --arg tag "$tag" 'del(.nodes[$tag])' "$state" > "$state.next" && atomic_mv "$state.next" "$state" || return 1
-            jq --arg tag "$tag" 'del(.inbounds[]|select(.tag==$tag))' "$config" > "$config.next" && atomic_mv "$config.next" "$config" || return 1
-            printf '将删除入站：%q\n' "$tag" ;;
-        5)
-            tag=$(choose_inbound "$config") || return 1
-            multi_uri_lines "$config" "$state" "$tag"
-            return $? ;;
-    esac
-    if [[ "$choice" = 1 || "$choice" = 2 ]]; then
-        if jq -e '.google.default != ""' "$state" >/dev/null; then
-            if confirm '新增入站使用默认分流出口？' y; then
-                gg_assert_managed "$config" "$state" || return 1
-                jq --slurpfile p "$plan" '.google.bindings += ($p[0] | map({key:.tag,value:"default"}) | from_entries)' \
-                    "$state" > "$state.next" && atomic_mv "$state.next" "$state" || return 1
-                bound=true
-            fi
+        else
+            choice=1
         fi
-        jq -r '.[] | "  新增 \(.tag) (\(.type)) 端口 \(.port)"' "$plan" || return 1
-        if $bound; then info '新增入站继承默认分流出口'; else info '新增入站不添加 Google / Gemini 分流绑定'; fi
-        if jq -e 'any(.[]; (.copy_from == null) and (.type == "hysteria2" or .type == "tuic"))' "$plan" >/dev/null; then needs_cert=true; fi
-    fi
-    confirm '应用以上变更？' || return 0
-    realize_plan "$config" "$state" "$plan" || return 1
-    if $bound; then gg_render "$config" "$state" > "$config.next" && atomic_mv "$config.next" "$config" || return 1; fi
-    apply_panel_config "$config" "$state" "$needs_cert" || return 1
-    info '入站配置已更新，未修改其他入站的端口和凭据'
-    generate_uris || warn '客户端链接文件未更新，请使用面板重新导出'
+        case "$choice" in
+            1)
+                rc=0; plan_new_inbounds "$config" "$plan" || rc=$?
+                if ((rc == 2)); then
+                    if [ "$mode" != menu ]; then return 0; fi
+                    continue
+                fi
+                if ((rc != 0)); then return 1; fi ;;
+            2)
+                rc=0; tag=$(choose_inbound "$config") || rc=$?
+                if ((rc == 2)); then continue; fi
+                if ((rc != 0)); then pause_enter; continue; fi
+                local params
+                params=$(jq -er --arg tag "$tag" '.inbounds[] | select(.tag==$tag) | [.type, (.method // "2022-blake3-aes-128-gcm"), (.tls.server_name // "addons.mozilla.org")] | @tsv' "$config") || return 1
+                IFS=$'\t' read -r type method sni <<< "$params" || return 1
+                if ! jq -e --arg tag "$tag" '
+                    [.inbounds[] | select(.tag==$tag)] | length == 1 and (.[0] |
+                      if .type=="shadowsocks" then ((.users // []) == [] and (.destinations // []) == [])
+                      elif .type=="vless" or .type=="anytls" then .tls.reality.enabled==true and (.users|length)==1
+                      elif .type=="hysteria2" or .type=="tuic" then .tls.enabled==true and (.users|length)==1
+                      else false end)
+                ' "$config" >/dev/null; then err '暂不支持复制此入站形态（需要单用户和受支持的协议配置）'; pause_enter; continue; fi
+                if [ "$type" = shadowsocks ] && ! supported_ss_exit_method "$method"; then err '暂不支持复制该 SS 加密方式'; pause_enter; continue; fi
+                append_plan "$config" "$plan" "$type" auto "$method" "$sni" || return 1
+                jq --arg tag "$tag" '.[0].copy_from=$tag' "$plan" > "$plan.next" && atomic_mv "$plan.next" "$plan" || return 1 ;;
+            3)
+                rc=0; tag=$(choose_inbound "$config" "" true) || rc=$?
+                if ((rc == 2)); then continue; fi
+                if ((rc != 0)); then pause_enter; continue; fi
+                local old_port
+                params=$(jq -er --arg tag "$tag" 'first(.inbounds[]|select(.tag==$tag)) | select(.listen_port != null) | [.type, .listen_port] | @tsv' "$config") || {
+                    err '该入站没有可修改的监听端口'; pause_enter; continue
+                }
+                IFS=$'\t' read -r type old_port <<< "$params" || return 1
+                while :; do
+                    read -r -p "新端口（当前 ${old_port}）[回车取消]：" port || return 0
+                    if [ -z "$port" ] || [ "$port" = "$old_port" ]; then port=''; break; fi
+                    if valid_port "$port" && plan_port_free "$config" "$plan" "$type" "$port"; then break; fi
+                    warn '端口无效或已被同一传输协议占用'
+                done
+                [ -n "$port" ] || continue
+                printf '入站 %s 的端口：%s → %s\n' "$tag" "$old_port" "$port"
+                jq --arg tag "$tag" --argjson port "$port" '
+                    if ([.inbounds[] | select(.tag==$tag)]|length) != 1 then error("duplicate inbound tag")
+                    else (.inbounds[] | select(.tag==$tag)).listen_port=$port end
+                ' "$config" > "$config.next" && atomic_mv "$config.next" "$config" || return 1 ;;
+            4)
+                confirm_default=n
+                rc=0; tag=$(choose_inbound "$config") || rc=$?
+                if ((rc == 2)); then continue; fi
+                if ((rc != 0)); then pause_enter; continue; fi
+                if jq -e --arg tag "$tag" 'any(.inbounds[] | select(.tag==$tag); .listen_port == null) or (.inbounds|length)<2' "$config" >/dev/null; then
+                    err '不可删除非监听入站或最后一个入站'; pause_enter; continue
+                fi
+                if jq -e --arg tag "$tag" '.google.bindings | has($tag)' "$state" >/dev/null; then
+                    if ! gg_assert_managed "$config" "$state"; then pause_enter; continue; fi
+                    assign_binding "$state" "$tag" off || return 1
+                    bound=true
+                elif jq -e --arg tag "$tag" 'del(.inbounds) | any(.. | strings; . == $tag)' "$config" >/dev/null; then
+                    err '入站被现有配置引用，请先处理相关规则'; pause_enter; continue
+                fi
+                jq --arg tag "$tag" 'del(.nodes[$tag])' "$state" > "$state.next" && atomic_mv "$state.next" "$state" || return 1
+                jq --arg tag "$tag" 'del(.inbounds[]|select(.tag==$tag))' "$config" > "$config.next" && atomic_mv "$config.next" "$config" || return 1
+                warn "将删除入站：${tag}（客户端将无法继续连接该节点）" ;;
+            5)
+                rc=0; tag=$(choose_inbound "$config" "" true) || rc=$?
+                if ((rc == 2)); then continue; fi
+                if ((rc != 0)); then pause_enter; continue; fi
+                hr
+                multi_uri_lines "$config" "$state" "$tag" || true
+                hr
+                pause_enter
+                continue ;;
+        esac
+        if [[ "$choice" = 1 || "$choice" = 2 ]]; then
+            if jq -e '.google.default != ""' "$state" >/dev/null; then
+                if confirm '新增入站使用默认分流出口？' y; then
+                    if ! gg_assert_managed "$config" "$state"; then
+                        if [ "$mode" != menu ]; then return 1; fi
+                        pause_enter; continue
+                    fi
+                    jq --slurpfile p "$plan" '.google.bindings += ($p[0] | map({key:.tag,value:"default"}) | from_entries)' \
+                        "$state" > "$state.next" && atomic_mv "$state.next" "$state" || return 1
+                    bound=true
+                fi
+            fi
+            jq -r '.[] | "  + \(.tag) (\(.type)) 端口 \(.port)"' "$plan" || return 1
+            if $bound; then info '新增入站继承默认分流出口'; else info '新增入站不添加 Google / Gemini 分流绑定'; fi
+            if jq -e 'any(.[]; (.copy_from == null) and (.type == "hysteria2" or .type == "tuic"))' "$plan" >/dev/null; then needs_cert=true; fi
+        fi
+        if ! confirm '应用以上变更？' "$confirm_default"; then
+            info '已取消'
+            if [ "$mode" != menu ]; then return 0; fi
+            continue
+        fi
+        realize_plan "$config" "$state" "$plan" || return 1
+        if $bound; then gg_render "$config" "$state" > "$config.next" && atomic_mv "$config.next" "$config" || return 1; fi
+        if apply_panel_config "$config" "$state" "$needs_cert"; then
+            ok '入站配置已更新，未修改其他入站的端口和凭据'
+            generate_uris >/dev/null || warn '客户端链接文件未更新，请使用面板重新导出'
+        else
+            if [ "$mode" != menu ]; then return 1; fi
+            pause_enter
+        fi
+        if [ "$mode" != menu ]; then return 0; fi
+    done
 )
 
 action_edit_config() (
@@ -2260,7 +2919,7 @@ action_generate_relay() (
     local host relay_script complete=false tag SS_METHOD SS_PORT SS_PSK REALITY_SNI metadata
     require_direct_deployment || return 1
     if ! jq -e 'any(.inbounds[]?; .type == "shadowsocks")' "$CONFIG_PATH" >/dev/null; then add_landing_ss || return 1; fi
-    tag=$(choose_inbound "$CONFIG_PATH" shadowsocks) || return 1
+    tag=$(choose_inbound "$CONFIG_PATH" shadowsocks true) || return 1
     metadata=$(jq -ec --arg tag "$tag" '
       first(.inbounds[]|select(.tag==$tag and .type=="shadowsocks")) |
       if ((.users // []) != [] or (.destinations // []) != []) then error("请选择独立密码的 Shadowsocks 入站")
@@ -2337,13 +2996,29 @@ deploy_relay() (
     if [ -f "$CONFIG_PATH" ]; then
         confirm "检测到已有线路机配置，是否替换并重新生成客户端链接？" || { info "已取消"; return 0; }
     fi
+    local sockets='' i
+    sockets=$(ss -H -lnt 2>/dev/null || true)
     while :; do
-        read -r -p "请输入线路机监听端口(留空随机 20000-65000): " port || return 1
+        read -r -p "请输入线路机监听端口（留空随机 20000-65000）：" port || return 1
         if [ -z "$port" ]; then
-            port=$(shuf -i 20000-65000 -n 1 2>/dev/null) || port=$((RANDOM % 45001 + 20000))
+            for ((i=0; i<100; i++)); do
+                port=$(shuf -i 20000-65000 -n 1 2>/dev/null) || port=$((RANDOM % 45001 + 20000))
+                if ! awk -v p="$port" '$4 ~ (":" p "$") { used=1 } END { exit !used }' <<< "$sockets"; then
+                    break
+                fi
+                port=''
+            done
+            if [ -z "$port" ]; then err "未能找到可用端口"; return 1; fi
+            info "已选择随机端口：$port"
             break
         fi
-        if valid_port "$port"; then break; fi
+        if valid_port "$port"; then
+            if awk -v p="$port" '$4 ~ (":" p "$") { used=1 } END { exit !used }' <<< "$sockets"; then
+                warn "端口 ${port} 已被占用，请换一个"
+                continue
+            fi
+            break
+        fi
         warn "端口必须是 1–65535 之间的整数"
     done
 
@@ -2415,7 +3090,15 @@ deploy_relay() (
     setup_service || return 1
     committed=true
     if [ "$OS" = alpine ]; then remember_alpine_package || warn "未能保存 Alpine 软件包供将来回退"; fi
-    info "线路机入站已就绪，客户端链接保存在 ${uri_file}（仅所有者可读写）"
+    ok "线路机入站已就绪，客户端链接保存在 ${uri_file}（仅所有者可读写）"
+    if [ -t 0 ] && [ -s "$uri_file" ]; then
+        if confirm '立即显示客户端链接？' y; then
+            hr
+            command cat -- "$uri_file"
+            hr
+            dim '提示：以上链接包含凭据，请勿公开分享。'
+        fi
+    fi
 )
 
 info "安装线路机依赖..."
@@ -2436,35 +3119,118 @@ RELAY_EOF
     info "上传后在线路机用 root 执行: bash <上传后的脚本路径>"
 )
 
-# 固定菜单编号，避免同协议多实例时选项来回变化。
+show_panel_help() {
+    printf '%s\n' \
+        '用法：sb [命令]' \
+        '' \
+        '快捷命令：' \
+        '  sb                  打开交互管理面板' \
+        '  sb uri [tag]        输出全部或指定入站的客户端链接' \
+        '  sb add              直接新增入站（兼容 --add-inbounds）' \
+        '  sb status           查看服务状态' \
+        '  sb start            启动服务' \
+        '  sb stop             停止服务' \
+        '  sb restart          重启服务' \
+        '  sb log [-f]         查看最近日志（-f 实时跟踪）' \
+        '  sb test             测试所有 Google / Gemini 分流出口连通性' \
+        '  sb update           更新 sing-box' \
+        '  sb help             显示本帮助'
+}
+
+case "${1:-}" in
+    -h|--help|help) show_panel_help; exit 0 ;;
+esac
 if [ "$(id -u)" != 0 ]; then err '请用 root 权限运行 sb'; exit 1; fi
-if [ "${1:-}" = --add-inbounds ]; then
-    require_direct_deployment || exit 1
-    with_config_lock action_manage_inbounds add
-    exit $?
-fi
+case "${1:-}" in
+    --add-inbounds|add)
+        require_direct_deployment || exit 1
+        with_config_lock action_manage_inbounds add
+        exit $? ;;
+    uri)
+        with_config_lock action_view_uri "${2:-}"
+        exit $? ;;
+    status)
+        service_status
+        exit $? ;;
+    start)
+        with_config_lock service_start && ok '已启动'
+        exit $? ;;
+    stop)
+        with_config_lock service_stop && ok '已停止'
+        exit $? ;;
+    restart)
+        with_config_lock service_restart && ok '已重启'
+        exit $? ;;
+    log|logs)
+        if [ "${2:-}" = -f ]; then action_view_logs true; else action_view_logs false; fi
+        exit $? ;;
+    test)
+        with_config_lock action_test_google_exits
+        exit $? ;;
+    update)
+        with_config_lock action_update
+        exit $? ;;
+    '') ;;
+    *)
+        err "未知命令：$1"
+        show_panel_help >&2
+        exit 1 ;;
+esac
+
 while :; do
-    printf '\n'
-    printf '%s\n' '=== Sing-box 管理面板 ===' '1) 查看客户端链接' '2) 入站管理' '3) Google / Gemini 分流' \
-        '4) 启动服务' '5) 停止服务' '6) 重启服务' '7) 查看状态' '8) 更新 sing-box' \
-        '9) 生成线路机脚本' '10) 查看配置路径' '11) 手工编辑配置' '12) 卸载' '0) 退出'
-    read -r -p '选项 [0]：' opt || break
-    case "$opt" in
-        1) with_config_lock action_view_uri || true ;;
-        2) if require_direct_deployment; then with_config_lock action_manage_inbounds || true; fi ;;
-        3) with_config_lock action_manage_google || true ;;
-        4) if with_config_lock service_start; then info '已启动'; fi ;;
-        5) if with_config_lock service_stop; then info '已停止'; fi ;;
-        6) if with_config_lock service_restart; then info '已重启'; fi ;;
-        7) service_status || true ;;
-        8) with_config_lock action_update || true ;;
-        9) with_config_lock action_generate_relay || true ;;
-        10) printf '%s\n' "$CONFIG_PATH" ;;
-        11) with_config_lock action_edit_config || true ;;
-        12) if with_config_lock action_uninstall; then break; fi ;;
-        0|'') break ;;
-        *) warn '无效选项' ;;
-    esac
+    render_panel_header
+    if is_relay_deployment; then
+        printf '%s\n' \
+            '  [节点]' \
+            '    1) 查看客户端链接' \
+            '  [服务与排障]' \
+            '    2) 启动 / 停止 / 重启' \
+            '    3) 查看状态与日志' \
+            '  [维护]' \
+            '    4) 更新 sing-box' \
+            '    5) 手工编辑配置' \
+            '    6) 卸载' \
+            '    0) 退出'
+        hr
+        read -r -p '选项 [0]：' opt || break
+        case "$opt" in
+            1) hr; with_config_lock action_view_uri || true; hr; pause_enter ;;
+            2) action_service_control || true ;;
+            3) action_view_status_logs || true ;;
+            4) with_config_lock action_update || true; pause_enter ;;
+            5) with_config_lock action_edit_config || true ;;
+            6) if with_config_lock action_uninstall; then break; fi ;;
+            0|'') break ;;
+            *) warn '无效选项' ;;
+        esac
+    else
+        printf '%s\n' \
+            '  [节点与分流]' \
+            '    1) 查看客户端链接        2) 入站管理' \
+            '    3) Google / Gemini 分流  4) 修改连接域名与后缀' \
+            '  [服务与排障]' \
+            '    5) 启动 / 停止 / 重启    6) 查看状态与日志' \
+            '  [维护与扩展]' \
+            '    7) 更新 sing-box         8) 生成线路机脚本' \
+            '    9) 手工编辑配置         10) 卸载' \
+            '    0) 退出'
+        hr
+        read -r -p '选项 [0]：' opt || break
+        case "$opt" in
+            1) hr; with_config_lock action_view_uri || true; hr; pause_enter ;;
+            2) if require_direct_deployment; then with_config_lock action_manage_inbounds || true; fi ;;
+            3) with_config_lock action_manage_google || true ;;
+            4) with_config_lock action_edit_display_meta || true ;;
+            5) action_service_control || true ;;
+            6) action_view_status_logs || true ;;
+            7) with_config_lock action_update || true; pause_enter ;;
+            8) with_config_lock action_generate_relay || true; pause_enter ;;
+            9) with_config_lock action_edit_config || true ;;
+            10) if with_config_lock action_uninstall; then break; fi ;;
+            0|'') break ;;
+            *) warn '无效选项' ;;
+        esac
+    fi
 done
 SB_SCRIPT
 }
