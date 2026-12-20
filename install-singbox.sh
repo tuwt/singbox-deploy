@@ -42,15 +42,25 @@ info "检测到系统: $OS (${OS_ID:-unknown})"
 
 # -----------------------
 # 检查 root 权限
-check_root() {
-    if [ "$(id -u)" != "0" ]; then
-        err "此脚本需要 root 权限"
-        err "请使用: sudo bash -c \"\$(curl -fsSL ...)\" 或切换到 root 用户"
-        exit 1
-    fi
-}
+if [ "$(id -u)" != "0" ]; then
+    err "此脚本需要 root 权限"
+    err "请使用: sudo bash -c \"\$(curl -fsSL ...)\" 或切换到 root 用户"
+    exit 1
+fi
 
-check_root
+confirm() {
+    local prompt="$1" default="${2:-n}" answer
+    while :; do
+        if [ "$default" = y ]; then
+            read -r -p "${prompt} [Y/n] " answer || return 1
+            case "$answer" in ''|[Yy]) return 0 ;; [Nn]) return 1 ;; esac
+        else
+            read -r -p "${prompt} [y/N] " answer || return 1
+            case "$answer" in [Yy]) return 0 ;; ''|[Nn]) return 1 ;; esac
+        fi
+        warn '请输入 y 或 n' >&2
+    done
+}
 
 # -----------------------
 # 安装依赖
@@ -104,6 +114,7 @@ with_config_lock() (
 
 CONFIG_PATH="/etc/sing-box/config.json"
 SERVICE_NAME=sing-box
+ALPINE_EDGE_REPO="https://dl-cdn.alpinelinux.org/alpine/edge/community"
 
 valid_port() {
     [[ "$1" =~ ^[1-9][0-9]{0,4}$ ]] && (( 10#$1 <= 65535 ))
@@ -216,10 +227,23 @@ valid_ip() {
     if [[ "$1" == *:* ]]; then valid_ss_ipv6 "$1"; else valid_ss_ipv4 "$1"; fi
 }
 
+# 获取公网 IP（优先 IPv4，兼容 IPv6-only，校验格式）
+get_public_ip() {
+    local ip="" url
+    for url in "https://api.ipify.org" "https://api64.ipify.org" "https://ipinfo.io/ip" "https://ifconfig.me" "https://icanhazip.com"; do
+        ip=$(curl -fsS --connect-timeout 3 --max-time 5 "$url" 2>/dev/null | tr -d '[:space:]' || true)
+        if [ -n "$ip" ] && valid_ip "$ip"; then
+            printf '%s\n' "$ip"
+            return 0
+        fi
+    done
+    return 1
+}
+
 # 便于主安装、面板和线路机复用同一份就绪检查与基础校验。
 print_service_helpers() {
-    declare -f atomic_mv valid_port valid_ss_ipv4 valid_ss_ipv6 valid_ip verify_sing_box_version \
-        fetch_official_package alpine_installed_version fetch_alpine_package remember_alpine_package \
+    declare -f info warn err detect_os confirm with_config_lock atomic_mv valid_port valid_ss_ipv4 valid_ss_ipv6 valid_ip get_public_ip \
+        verify_sing_box_version fetch_official_package install_official_package alpine_installed_version fetch_alpine_package remember_alpine_package \
         configured_listeners check_candidate service_ctl service_is_active \
         service_pid listener_owned_by_service wait_service_ready setup_service restore_deployment
 }
@@ -246,8 +270,8 @@ rand_port() {
 
 # 生成随机密码
 rand_pass() {
-    local pass
-    pass=$(openssl rand -base64 16 2>/dev/null | tr -d '\n\r') || pass=$(head -c 16 /dev/urandom | base64 2>/dev/null | tr -d '\n\r')
+    local size="${1:-16}" pass
+    pass=$(openssl rand -base64 "$size" 2>/dev/null | tr -d '\n\r') || pass=$(head -c "$size" /dev/urandom | base64 2>/dev/null | tr -d '\n\r')
     echo "$pass"
 }
 
@@ -579,10 +603,9 @@ alpine_installed_version() {
 }
 
 fetch_alpine_package() {
-    local dest="$1" version="$2" name
+    local dest="$1" version="$2" name repo="${ALPINE_EDGE_REPO:-https://dl-cdn.alpinelinux.org/alpine/edge/community}"
     name="sing-box-$version.apk"
-    apk fetch --repository=https://dl-cdn.alpinelinux.org/alpine/edge/community \
-        -o "$dest" "sing-box=$version" >&2 || return 1
+    apk fetch --no-cache --repository="$repo" -o "$dest" "sing-box=$version" >&2 || return 1
     [ -s "$dest/$name" ] && apk verify "$dest/$name" >&2 || return 1
     printf '%s\n' "$dest/$name"
 }
@@ -612,7 +635,7 @@ install_singbox() {
         alpine)
             info "使用 Edge 仓库安装 sing-box"
             : > "$marker" || return 1
-            apk add --no-cache --repository=https://dl-cdn.alpinelinux.org/alpine/edge/community sing-box || {
+            apk add --no-cache --repository="${ALPINE_EDGE_REPO:-https://dl-cdn.alpinelinux.org/alpine/edge/community}" sing-box || {
                 err "sing-box 安装失败"
                 exit 1
             }
@@ -639,13 +662,8 @@ install_singbox() {
 }
 
 # -----------------------
-# 生成 HY2/TUIC 自签证书(仅在需要时)
+# 生成 HY2/TUIC 自签证书(仅在需要时由调用方调用)
 generate_cert() (
-    if ! $ENABLE_HY2 && ! $ENABLE_TUIC; then
-        info "跳过证书生成(未选择 HY2 或 TUIC)"
-        return 0
-    fi
-
     local cert_dir="${CONFIG_PATH%/*}/certs" work
     info "生成 HY2/TUIC 自签证书..."
     mkdir -p "$cert_dir" || return 1
@@ -856,10 +874,6 @@ gg_prompt_outbound() (
 # 管理数据只保存显示信息和分流选择；凭据只在 sing-box 配置内。
 managed_state_path() { printf '%s/.deploy-state.json\n' "${CONFIG_PATH%/*}"; }
 
-write_empty_state() {
-    jq -n --arg host "$1" --arg suffix "$2" '{host:$host,suffix:$suffix,nodes:{},google:{default:"",bindings:{},labels:{}}}' > "$3"
-}
-
 load_managed_state() {
     local config="$1" state="$2" existing host='' suffix='' key='' dir
     existing=$(managed_state_path) || return 1
@@ -960,14 +974,17 @@ prompt_inbound_auth() {
 }
 
 append_plan() {
-    local config="$1" plan="$2" type="$3" custom="$4" method="${5:-2022-blake3-aes-128-gcm}" sni="${6:-addons.mozilla.org}"
-    local prefix tag choice port n=1 tmp="$2.next" auth="$2.auth"
+    local config="$1" plan="$2" type="$3" mode="${4:-auto}" method="${5:-2022-blake3-aes-128-gcm}" sni="${6:-addons.mozilla.org}"
+    local prefix tag choice port n=1 tmp="$2.next" auth="$2.auth" ask_port=false
     case "$type" in shadowsocks) prefix=ss ;; hysteria2) prefix=hy2 ;; *) prefix="$type" ;; esac
     until jq -e --slurpfile plan "$plan" --arg tag "$prefix-$n" '
         all(.inbounds[]?; .tag != $tag) and all($plan[0][]; .tag != $tag)' "$config" >/dev/null; do ((n+=1)); done
     tag="$prefix-$n"
-    printf '配置 %s (%s)\n' "$tag" "$type"
-    if $custom; then
+    if [ "$mode" != auto ]; then
+        printf '配置 %s (%s)\n' "$tag" "$type"
+        ask_port=true
+    fi
+    if [ "$mode" = custom ]; then
         while :; do
             read -r -p "实例名称 [$tag]（字母、数字、-_）：" choice || return 1
             choice=${choice:-$tag}
@@ -994,15 +1011,16 @@ append_plan() {
             done
         fi
     fi
-    port=$(choose_plan_port "$config" "$plan" "$type" "$custom") || return 1
-    if $custom; then prompt_inbound_auth "$type" "$method" > "$auth" || return 1; else printf '{}\n' > "$auth" || return 1; fi
+    port=$(choose_plan_port "$config" "$plan" "$type" "$ask_port") || return 1
+    if [ "$mode" = auto ]; then printf '  + %s (%s, 端口 %s)\n' "$tag" "$type" "$port"; fi
+    if [ "$mode" = custom ]; then prompt_inbound_auth "$type" "$method" > "$auth" || return 1; else printf '{}\n' > "$auth" || return 1; fi
     jq --arg type "$type" --arg tag "$tag" --argjson port "$port" --arg method "$method" --arg sni "$sni" --slurpfile auth "$auth" '
         . += [{type:$type,tag:$tag,port:$port,method:$method,sni:$sni,auth:$auth[0]}]
     ' "$plan" > "$tmp" && atomic_mv "$tmp" "$plan" && rm -f -- "$auth"
 }
 
 plan_new_inbounds() {
-    local config="$1" plan="$2" choice entry idx count n total custom=false valid
+    local config="$1" plan="$2" choice mode=auto entry idx count n total valid
     local -a types=(shadowsocks hysteria2 tuic vless anytls) entries counts
     printf '%s\n' '1) Shadowsocks  2) Hysteria2  3) TUIC  4) VLESS Reality  5) AnyTLS Reality'
     while :; do
@@ -1018,11 +1036,18 @@ plan_new_inbounds() {
         if $valid && ((total > 0 && total <= 50)); then break; fi
         warn '请输入有效的编号和数量，一次最多新增 50 个入站'
     done
-    read -r -p '端口和凭据：[回车] 自动生成 / [e] 自定义名称、端口和凭据：' choice || return 1
-    if [[ "$choice" == [Ee] ]]; then custom=true; fi
+    while :; do
+        read -r -p '参数配置：[回车] 全部自动 / [p] 自定义端口 / [e] 完整自定义（名称、端口、SNI、凭据）：' choice || return 1
+        case "$choice" in
+            '') mode=auto; break ;;
+            [Pp]) mode=port; break ;;
+            [Ee]) mode=custom; break ;;
+            *) warn '无效输入：请直接回车（全部自动）、输入 p（自定义端口）或输入 e（完整自定义）' ;;
+        esac
+    done
     for idx in "${!types[@]}"; do
         for ((n=0; n<counts[idx]; n++)); do
-            append_plan "$config" "$plan" "${types[idx]}" "$custom" || return 1
+            append_plan "$config" "$plan" "${types[idx]}" "$mode" || return 1
         done
     done
 }
@@ -1041,7 +1066,7 @@ realize_plan() {
         case "$type" in
             shadowsocks)
                 size=16; case "$method" in 2022-blake3-aes-256-gcm|2022-blake3-chacha20-poly1305) size=32 ;; esac
-                if [ -z "$pass" ]; then pass=$(openssl rand -base64 "$size") || return 1; fi ;;
+                if [ -z "$pass" ]; then pass=$(rand_pass "$size") || return 1; fi ;;
             hysteria2|tuic|vless|anytls) ;;
             *) return 1 ;;
         esac
@@ -1163,12 +1188,10 @@ add_named_exit() {
 
 fresh_gg_wizard() {
     local config="$1" state="$2" plan="$3" answer tag mode selection
-    read -r -p '启用 Google / Gemini 分流？[y/N] ' answer || return 1
-    [[ "$answer" =~ ^[Yy]$ ]] || return 0
+    confirm '启用 Google / Gemini 分流？' || return 0
     while :; do
         add_named_exit "$config" "$state" || return 1
-        read -r -p '继续添加 SS 出口？[y/N] ' answer || return 1
-        [[ "$answer" =~ ^[Yy]$ ]] || break
+        confirm '继续添加 SS 出口？' || break
     done
     if jq -e '.google.labels|length > 1' "$state" >/dev/null; then
         info '选择默认分流出口'
@@ -1177,14 +1200,20 @@ fresh_gg_wizard() {
     fi
     jq --slurpfile p "$plan" '.google.bindings=($p[0]|map({key:.tag,value:"default"})|from_entries)' \
         "$state" > "$state.next" && atomic_mv "$state.next" "$state" || return 1
-    read -r -p '分流：[回车] 全部继承默认 / [e] 设置例外：' answer || return 1
-    if [[ "$answer" =~ ^[Ee]$ ]]; then
-        jq --slurpfile p "$plan" '.inbounds=($p[0]|map({tag,type,listen_port:.port}))' "$config" > "$config.preview" || return 1
-        while tag=$(choose_inbound "$config.preview"); do
-            mode=$(choose_exit "$state" true) || continue
-            assign_binding "$state" "$tag" "$mode" || return 1
-        done
-    fi
+    while :; do
+        read -r -p '分流：[回车] 全部继承默认 / [e] 设置例外：' answer || return 1
+        case "$answer" in
+            '') break ;;
+            [Ee])
+                jq --slurpfile p "$plan" '.inbounds=($p[0]|map({tag,type,listen_port:.port}))' "$config" > "$config.preview" || return 1
+                while tag=$(choose_inbound "$config.preview"); do
+                    mode=$(choose_exit "$state" true) || continue
+                    assign_binding "$state" "$tag" "$mode" || return 1
+                done
+                break ;;
+            *) warn '无效输入：请直接回车或输入 e' ;;
+        esac
+    done
 }
 
 create_config() (
@@ -1199,7 +1228,7 @@ create_config() (
 
 prepare_fresh_configuration() (
     umask 077
-    local expected="$1" current host suffix answer preview FRESH_WORK ENABLE_HY2=false ENABLE_TUIC=false
+    local expected="$1" current host suffix preview FRESH_WORK need_cert=false
     if [ "$expected" = new ]; then
         if [ -e "$CONFIG_PATH" ] || [ -L "$CONFIG_PATH" ]; then err '已出现现有配置，请重新运行'; return 1; fi
     else
@@ -1215,26 +1244,26 @@ prepare_fresh_configuration() (
     printf '[]\n' > "$FRESH_WORK/plan.json" || return 1
     plan_new_inbounds "$FRESH_WORK/config.json" "$FRESH_WORK/plan.json" || return 1
     read -r -p '节点名称后缀 [无]：' suffix || return 1
-    if [ -n "$suffix" ]; then suffix="-$suffix"; fi
+    if [ -n "$suffix" ]; then suffix="-${suffix#-}"; fi
     while :; do
         read -r -p '节点连接域名或 IP [自动检测]：' host || return 1
         case "$host" in \[*\]) host=${host:1:${#host}-2} ;; esac
         if [ -z "$host" ] || valid_ss_exit_host "$host"; then break; fi
         warn '请输入有效域名、IPv4 或 IPv6 地址'
     done
-    write_empty_state "$host" "$suffix" "$FRESH_WORK/state.json" || return 1
+    jq -n --arg host "$host" --arg suffix "$suffix" '{host:$host,suffix:$suffix,nodes:{},google:{default:"",bindings:{},labels:{}}}' \
+        > "$FRESH_WORK/state.json" || return 1
     fresh_gg_wizard "$FRESH_WORK/config.json" "$FRESH_WORK/state.json" "$FRESH_WORK/plan.json" || return 1
     preview="$FRESH_WORK/preview.json"
     jq '{inbounds:map({tag,type,listen_port:.port})}' "$FRESH_WORK/plan.json" > "$preview" || return 1
     binding_overview "$preview" "$FRESH_WORK/state.json" || return 1
     if [ "$expected" != new ]; then warn '本次为全量重建：旧入站和分流将被替换，旧配置会保留在备份目录'; fi
-    read -r -p '确认应用？[y/N] ' answer || return 1
-    [[ "$answer" =~ ^[Yy]$ ]] || return 0
-    if jq -e 'any(.[]; .type=="hysteria2" or .type=="tuic")' "$FRESH_WORK/plan.json" >/dev/null; then ENABLE_HY2=true; fi
-    deploy_config "$expected" || return 1
+    confirm '确认应用？' || return 0
+    if jq -e 'any(.[]; .type=="hysteria2" or .type=="tuic")' "$FRESH_WORK/plan.json" >/dev/null; then need_cert=true; fi
+    deploy_config "$expected" "$need_cert" || return 1
     multi_save_uris "$CONFIG_PATH" "$(managed_state_path)" || warn '客户端链接未写入，请通过面板重试'
     publish_management_panel || return 1
-    info '部署完成。客户端链接也可通过管理面板查看。'
+    info "部署完成！客户端链接已保存至 ${CONFIG_PATH%/*}/uris.txt，也可通过管理面板查看。"
 )
 
 run_installer() {
@@ -1242,21 +1271,25 @@ run_installer() {
     if [ -e "$CONFIG_PATH" ] || [ -L "$CONFIG_PATH" ]; then
         printf '%s\n' '检测到已有配置：' '1) 新增入站（保留原节点和分流）' \
             '2) 管理现有入站或 Google / Gemini 出口' '3) 全量重建（覆盖配置）' '0) 退出 [默认]'
-        read -r -p '选项 [0]：' choice || return 0
-        case "$choice" in
-            1|2)
-                if ! command -v jq >/dev/null || ! command -v flock >/dev/null || ! command -v ss >/dev/null; then install_deps || return 1; fi
-                publish_management_panel || return 1
-                if [ "$choice" = 1 ]; then "$PANEL_PATH" --add-inbounds; else "$PANEL_PATH"; fi
-                return $? ;;
-            3)
-                if [ ! -f "$CONFIG_PATH" ]; then err '现有配置不是普通文件，不会覆盖'; return 1; fi
-                expected=$(sha256sum -- "$CONFIG_PATH") || return 1
-                warn '全量重建不会保留原有端口、凭据或分流绑定'
-                read -r -p '输入 REBUILD 继续（最终应用前还会确认）：' choice || return 0
-                [ "$choice" = REBUILD ] || return 0 ;;
-            *) return 0 ;;
-        esac
+        while :; do
+            read -r -p '选项 [0]：' choice || return 0
+            case "$choice" in
+                1|2)
+                    if ! command -v jq >/dev/null || ! command -v flock >/dev/null || ! command -v ss >/dev/null; then install_deps || return 1; fi
+                    publish_management_panel || return 1
+                    if [ "$choice" = 1 ]; then "$PANEL_PATH" --add-inbounds; else "$PANEL_PATH"; fi
+                    return $? ;;
+                3)
+                    if [ ! -f "$CONFIG_PATH" ]; then err '现有配置不是普通文件，不会覆盖'; return 1; fi
+                    expected=$(sha256sum -- "$CONFIG_PATH") || return 1
+                    warn '全量重建不会保留原有端口、凭据或分流绑定'
+                    read -r -p '输入 REBUILD 继续（最终应用前还会确认）：' choice || return 0
+                    [ "$choice" = REBUILD ] || return 0
+                    break ;;
+                0|'') return 0 ;;
+                *) warn '无效选项' ;;
+            esac
+        done
     fi
     install_deps || return 1
     with_config_lock prepare_fresh_configuration "$expected"
@@ -1279,35 +1312,29 @@ setup_service() (
     trap 'rm -f -- "$candidate"' EXIT
 
     if [ "$OS" = "alpine" ]; then
-        if ! {
-            if ! cat <<'OPENRC_HEAD'
-#!/sbin/openrc-run
-
-name="sing-box"
-description="Sing-box Proxy Server"
-OPENRC_HEAD
-            then return 1; fi
-            printf 'command="%s"\n' "$singbox_bin" || return 1
-            cat <<'OPENRC_TAIL'
-command_args="run -c /etc/sing-box/config.json"
-pidfile="/run/${RC_SVCNAME}.pid"
-output_log="/var/log/sing-box.log"
-error_log="/var/log/sing-box.err"
-# 自动拉起（程序崩溃、OOM、被 kill 后自动恢复）
-supervisor=supervise-daemon
-supervise_daemon_args="--respawn-max 0 --respawn-delay 5"
-
-depend() {
-    need net
-    after firewall
-}
-
-start_pre() {
-    checkpath --directory --mode 0755 /var/log
-    checkpath --directory --mode 0755 /run
-}
-OPENRC_TAIL
-        } > "$candidate"; then return 1; fi
+        printf '%s\n' \
+            '#!/sbin/openrc-run' \
+            '' \
+            'name="sing-box"' \
+            'description="Sing-box Proxy Server"' \
+            "command=\"${singbox_bin}\"" \
+            'command_args="run -c /etc/sing-box/config.json"' \
+            'pidfile="/run/${RC_SVCNAME}.pid"' \
+            'output_log="/var/log/sing-box.log"' \
+            'error_log="/var/log/sing-box.err"' \
+            '# 自动拉起（程序崩溃、OOM、被 kill 后自动恢复）' \
+            'supervisor=supervise-daemon' \
+            'supervise_daemon_args="--respawn-max 0 --respawn-delay 5"' \
+            '' \
+            'depend() {' \
+            '    need net' \
+            '    after firewall' \
+            '}' \
+            '' \
+            'start_pre() {' \
+            '    checkpath --directory --mode 0755 /var/log' \
+            '    checkpath --directory --mode 0755 /run' \
+            '}' > "$candidate" || return 1
 
         chmod 755 "$candidate" && atomic_mv "$candidate" "$SERVICE_PATH" || return 1
         if ! service_ctl restart || ! wait_service_ready; then
@@ -1318,31 +1345,25 @@ OPENRC_TAIL
         rc-update add "$SERVICE_NAME" default >/dev/null 2>&1 || warn "添加开机自启失败"
         info "✅ OpenRC 入站已就绪"
     else
-        if ! {
-            if ! cat <<'SYSTEMD_HEAD'
-[Unit]
-Description=Sing-box Proxy Server
-Documentation=https://sing-box.sagernet.org
-After=network.target nss-lookup.target
-Wants=network.target
-
-[Service]
-Type=simple
-User=root
-WorkingDirectory=/etc/sing-box
-SYSTEMD_HEAD
-            then return 1; fi
-            printf 'ExecStart=%s run -c /etc/sing-box/config.json\n' "$singbox_bin" || return 1
-            cat <<'SYSTEMD_TAIL'
-ExecReload=/bin/kill -HUP $MAINPID
-Restart=on-failure
-RestartSec=10s
-LimitNOFILE=1048576
-
-[Install]
-WantedBy=multi-user.target
-SYSTEMD_TAIL
-        } > "$candidate"; then return 1; fi
+        printf '%s\n' \
+            '[Unit]' \
+            'Description=Sing-box Proxy Server' \
+            'Documentation=https://sing-box.sagernet.org' \
+            'After=network.target nss-lookup.target' \
+            'Wants=network.target' \
+            '' \
+            '[Service]' \
+            'Type=simple' \
+            'User=root' \
+            'WorkingDirectory=/etc/sing-box' \
+            "ExecStart=${singbox_bin} run -c /etc/sing-box/config.json" \
+            'ExecReload=/bin/kill -HUP $MAINPID' \
+            'Restart=on-failure' \
+            'RestartSec=10s' \
+            'LimitNOFILE=1048576' \
+            '' \
+            '[Install]' \
+            'WantedBy=multi-user.target' > "$candidate" || return 1
 
         chmod 644 "$candidate" && atomic_mv "$candidate" "$SERVICE_PATH" || return 1
         systemctl daemon-reload || return 1
@@ -1399,7 +1420,7 @@ restore_deployment() {
 deploy_config() (
     require_direct_deployment || return 1
     local config_dir was_running=false service_changed=false package_started=false committed=false
-    local snapshot file reinstall=n expected="$1"
+    local snapshot file expected="$1" need_cert="${2:-false}"
     config_dir=$(dirname "$CONFIG_PATH") || return 1
     local -a files=("$CONFIG_PATH" "$config_dir/.deploy-state.json" "$config_dir/uris.txt" "$config_dir/.config_cache" "$config_dir/.protocols"
         "$config_dir/.reality_pub" "$config_dir/.reality_sid" "$SERVICE_PATH"
@@ -1442,9 +1463,8 @@ deploy_config() (
     done
 
     # 重新配置不重新安装包；独立的软件包更新有自己的回退事务。
-    if ! command -v sing-box >/dev/null 2>&1; then reinstall=y; fi
-    if [ "$reinstall" = y ]; then install_singbox "$snapshot/.package-started" || return 1; fi
-    generate_cert "$snapshot/.applying" || return 1
+    if ! command -v sing-box >/dev/null 2>&1; then install_singbox "$snapshot/.package-started" || return 1; fi
+    if $need_cert; then generate_cert "$snapshot/.applying" || return 1; fi
     create_config "$snapshot/.applying" || return 1
     service_changed=true
     setup_service || return 1
@@ -1463,10 +1483,6 @@ ss_uri_userinfo() {
         printf '%s:%s' "$1" "$2" | base64 | tr -d '\r\n=' | tr '/+' '_-'
     fi
 }
-
-_multi_uri_err() { printf 'URI export: %s\n' "$*" >&2; }
-
-_multi_uri_encode() { uri_encode "$1"; }
 
 # Optional migration helper for the state initializer. Assign the result only
 # to matching legacy Reality nodes. Never source the old shell cache.
@@ -1570,7 +1586,7 @@ _multi_uri_render() {
     local cfg_dir="$1" host type tag legacy name port a b c d sni security param sid insecure
     local LC_ALL=C label auth uri query value
     if ! IFS= read -r -d '' host; then
-        _multi_uri_err 'invalid configuration/state, unsupported inbound shape, or unknown/ambiguous tag'
+        err '导出链接失败：配置/状态无效、入站形态不受支持或 tag 不明确'
         return 1
     fi
     # Resolve the address only if a selected row exists.
@@ -1579,9 +1595,6 @@ _multi_uri_render() {
             IFS= read -r -d '' "$value" || return 1
         done
         if [[ -z "$host" ]]; then
-            if ! declare -F get_public_ip >/dev/null; then
-                _multi_uri_err 'set state.host or provide get_public_ip'; return 1
-            fi
             host=$(get_public_ip 2>/dev/null) || host=YOUR_SERVER_IP
             host=${host:-YOUR_SERVER_IP}
         fi
@@ -1594,9 +1607,9 @@ _multi_uri_render() {
         elif [[ "$value" == "$host" && "$value" =~ ^[[:alnum:]._-]+$ ]]; then
             host=$value
         else
-            _multi_uri_err 'invalid connection host (expected host without port or scheme)'; return 1
+            err '导出链接失败：连接地址无效（请填写不含协议或端口的域名或 IP）'; return 1
         fi
-        label=$(_multi_uri_encode "$name") || return 1
+        label=$(uri_encode "$name") || return 1
         if [[ $security == reality ]]; then
             # Never apply the legacy shared key to a new tag. The initializer
             # should put imported keys in state.nodes[tag].public_key instead.
@@ -1605,28 +1618,28 @@ _multi_uri_render() {
                 param=${param%$'\r'}
             fi
             if ! [[ "$param" =~ ^[a-zA-Z0-9_-]+$ ]]; then
-                value=$(_multi_uri_encode "$tag") || return 1
-                _multi_uri_err "missing or invalid Reality public key for tag $value"; return 1
+                value=$(uri_encode "$tag") || return 1
+                err "导出链接失败：入站 $value 缺少或包含无效的 Reality 公钥"; return 1
             fi
             sni=${sni:-${legacy:+addons.mozilla.org}}
-            [[ -n "$sni" ]] || { _multi_uri_err 'missing Reality SNI'; return 1; }
+            [[ -n "$sni" ]] || { err '导出链接失败：缺少 Reality SNI'; return 1; }
         fi
-        sni=$(_multi_uri_encode "$sni") || return 1
+        sni=$(uri_encode "$sni") || return 1
         case "$type" in
             shadowsocks)
                 auth=$(ss_uri_userinfo "$a" "$b") || return 1
                 uri="ss://${auth}@${host}:${port}" ;;
             hysteria2|tuic)
-                auth=$(_multi_uri_encode "$b") || return 1
+                auth=$(uri_encode "$b") || return 1
                 if [[ $type == hysteria2 ]]; then
                     uri="hy2://${auth}@${host}:${port}/"
                     query="sni=${sni}${param:+&alpn=$param}"
                     if [[ -n "$c" ]]; then
-                        c=$(_multi_uri_encode "$c") && d=$(_multi_uri_encode "$d") || return 1
+                        c=$(uri_encode "$c") && d=$(uri_encode "$d") || return 1
                         query+="&obfs=${c}&obfs-password=${d}"
                     fi
                 else
-                    a=$(_multi_uri_encode "$a") && c=$(_multi_uri_encode "$c") || return 1
+                    a=$(uri_encode "$a") && c=$(uri_encode "$c") || return 1
                     uri="tuic://${a}:${auth}@${host}:${port}/"
                     query="congestion_control=${c}${param:+&alpn=$param}&sni=${sni}"
                 fi
@@ -1638,17 +1651,17 @@ _multi_uri_render() {
                 uri+="${query:+?$query}" ;;
             vless|anytls)
                 if [[ $type == vless ]]; then
-                    a=$(_multi_uri_encode "$a") && c=$(_multi_uri_encode "$c") || return 1
+                    a=$(uri_encode "$a") && c=$(uri_encode "$c") || return 1
                     uri="vless://${a}@${host}:${port}"
                     query="encryption=none${c:+&flow=$c}&"
                 else
-                    auth=$(_multi_uri_encode "$b") || return 1
+                    auth=$(uri_encode "$b") || return 1
                     uri="anytls://${auth}@${host}:${port}/"
                     query=''
                 fi
                 query+="security=${security}${sni:+&sni=$sni}"
                 if [[ $security == reality ]]; then
-                    sid=$(_multi_uri_encode "$sid") || return 1
+                    sid=$(uri_encode "$sid") || return 1
                     query+="&fp=chrome&pbk=${param}&sid=${sid}"
                 else
                     query+="${insecure:+&insecure=1}"
@@ -1665,10 +1678,6 @@ multi_uri_lines() (
     set +x
     set +a
     set -o pipefail
-    if (( $# < 2 || $# > 3 )); then _multi_uri_err 'usage: multi_uri_lines CONFIG STATE [tag]'; return 2; fi
-    if ! declare -F uri_encode >/dev/null || ! declare -F ss_uri_userinfo >/dev/null; then
-        _multi_uri_err 'uri_encode and ss_uri_userinfo are required'; return 1
-    fi
     local cfg_dir links
     cfg_dir=$(dirname -- "$1") || return 1
     links=$(_multi_uri_records "$@" | _multi_uri_render "$cfg_dir") || return 1
@@ -1678,13 +1687,12 @@ multi_uri_lines() (
 # 整份链接文件原子发布；单个入站直接用 multi_uri_lines。
 multi_save_uris() (
     set +x
-    if (( $# != 2 )); then _multi_uri_err 'usage: multi_save_uris CONFIG STATE'; return 2; fi
     local cfg_dir dest temp=''
     cfg_dir=$(dirname -- "$1") || return 1
     case "$cfg_dir" in -*) cfg_dir="./$cfg_dir" ;; esac
     dest="$cfg_dir/uris.txt"
     if [[ -d "$dest" || "$dest" -ef "$1" || "$dest" -ef "$2" ]]; then
-        _multi_uri_err 'uris.txt is a directory or aliases an input'; return 1
+        err '导出链接失败：uris.txt 是目录或与输入文件冲突'; return 1
     fi
     umask 077
     trap 'if [[ -n "$temp" ]]; then rm -f -- "$temp"; fi' EXIT
@@ -1695,8 +1703,7 @@ multi_save_uris() (
     multi_uri_lines "$1" "$2" > "$temp" || return 1
     atomic_mv "$temp" "$dest" || return 1
     temp=''
-    if declare -F info >/dev/null; then info "URI 已保存到: $dest"
-    else printf 'URI saved to: %s\n' "$dest"; fi
+    info "URI 已保存到: $dest"
 )
 
 # -----------------------
@@ -1742,45 +1749,20 @@ publish_management_panel() (
 
 write_panel_script() {
     printf '%s\n' '#!/usr/bin/env bash' '# tuwt/singbox-deploy 管理面板' 'set +x' || return 1
-    declare -f with_config_lock print_service_helpers install_official_package uri_encode ss_uri_userinfo is_managed_panel \
+    declare -f uri_encode ss_uri_userinfo is_managed_panel \
         rand_port rand_pass rand_uuid valid_domain_name require_direct_deployment generate_cert \
         supported_ss_exit_method valid_ss_exit_host ss_utf8_text valid_ss_exit_password decode_ss_percent decode_ss_base64 \
         parse_ss_exit_link prompt_ss_exit_details _gg_json gg_load_legacy gg_assert_managed gg_render gg_prompt_outbound \
-        managed_state_path write_empty_state load_managed_state plan_port_free choose_plan_port prompt_inbound_auth append_plan plan_new_inbounds \
+        managed_state_path load_managed_state plan_port_free choose_plan_port prompt_inbound_auth append_plan plan_new_inbounds \
         realize_plan assign_binding binding_overview choose_exit choose_inbound add_named_exit \
-        _multi_uri_err _multi_uri_encode _multi_uri_legacy_public_key _multi_uri_records _multi_uri_render multi_uri_lines multi_save_uris || return 1
+        _multi_uri_legacy_public_key _multi_uri_records _multi_uri_render multi_uri_lines multi_save_uris || return 1
     print_service_helpers || return 1
     cat <<'SB_SCRIPT'
 set -euo pipefail
 
-info() { echo -e "\033[1;34m[INFO]\033[0m $*"; }
-warn() { echo -e "\033[1;33m[WARN]\033[0m $*"; }
-err()  { echo -e "\033[1;31m[ERR]\033[0m $*" >&2; }
-
 CONFIG_PATH="/etc/sing-box/config.json"
 SERVICE_NAME="sing-box"
-
-# 检测系统
-detect_os() {
-    if [ -f /etc/os-release ]; then
-        . /etc/os-release
-        ID="${ID:-}"
-        ID_LIKE="${ID_LIKE:-}"
-    else
-        ID=""
-        ID_LIKE=""
-    fi
-
-    if echo "$ID $ID_LIKE" | grep -qi "alpine"; then
-        OS="alpine"
-    elif echo "$ID $ID_LIKE" | grep -Ei "debian|ubuntu" >/dev/null; then
-        OS="debian"
-    elif echo "$ID $ID_LIKE" | grep -Ei "centos|rhel|fedora" >/dev/null; then
-        OS="redhat"
-    else
-        OS="unknown"
-    fi
-}
+ALPINE_EDGE_REPO="https://dl-cdn.alpinelinux.org/alpine/edge/community"
 
 detect_os
 
@@ -1790,19 +1772,6 @@ service_stop() { service_ctl stop; }
 service_restart() { service_ctl restart && wait_service_ready; }
 service_status() {
     if [ "$OS" = alpine ]; then service_ctl status; else systemctl status "$SERVICE_NAME" --no-pager; fi
-}
-
-# 获取公网IP（优先 IPv4，兼容 IPv6-only，校验格式）
-get_public_ip() {
-    local ip="" url
-    for url in "https://api.ipify.org" "https://api64.ipify.org" "https://ipinfo.io/ip" "https://ifconfig.me" "https://icanhazip.com"; do
-        ip=$(curl -fsS --connect-timeout 3 --max-time 5 "$url" 2>/dev/null | tr -d '[:space:]' || true)
-        if [ -n "$ip" ] && valid_ip "$ip"; then
-            echo "$ip"
-            return 0
-        fi
-    done
-    echo "YOUR_SERVER_IP"
 }
 
 # 查看URI
@@ -1816,11 +1785,6 @@ action_view_uri() {
     generate_uris || { err "生成 URI 失败"; return 1; }
     echo ""
     command cat -- "$(dirname "$CONFIG_PATH")/uris.txt"
-}
-
-# 查看配置文件路径
-action_view_config() {
-    echo "$CONFIG_PATH"
 }
 
 # 配置、管理元数据和新证书在同一事务中发布（调用方持有配置锁）。
@@ -1853,7 +1817,7 @@ apply_panel_config() (
         fi
         if [ -e "$file" ] || [ -L "$file" ]; then cp -a -- "$file" "$snapshot/${file##*/}" || return 1; fi
     done
-    if $need_cert; then ENABLE_HY2=true ENABLE_TUIC=false generate_cert "$snapshot/.applying" || return 1; fi
+    if $need_cert; then generate_cert "$snapshot/.applying" || return 1; fi
     if ! check_candidate "$candidate"; then err '候选配置校验失败，未启动新配置'; return 1; fi
     chmod 600 "$candidate" || return 1
     if [ -n "$state" ]; then chmod 600 "$state" || return 1; fi
@@ -1878,7 +1842,7 @@ generate_uris() (
 action_manage_google() (
     require_direct_deployment || return 1
     umask 077
-    local work config state choice tag mode outbound old_label new_label answer NEW_EXIT
+    local work config state choice tag mode outbound old_label new_label changed=false NEW_EXIT
     work=$(mktemp -d "${CONFIG_PATH%/*}/.manage.XXXXXX") || return 1
     trap 'rm -rf -- "$work"' EXIT
     config="$work/config.json"; state="$work/state.json"
@@ -1887,8 +1851,14 @@ action_manage_google() (
     printf '\n'
     printf '%s\n' '1) 新增出口并绑定' '2) 仅新增出口' '3) 修改入站绑定（可连续选择）' \
         '4) 设置默认出口' '5) 删除未被引用的出口' '6) 更新出口连接信息' '0) 返回'
-    read -r -p '选项 [0]：' choice || return 1
-    case "$choice" in 1|2|3|4|5|6) ;; *) return 0 ;; esac
+    while :; do
+        read -r -p '选项 [0]：' choice || return 1
+        case "$choice" in
+            1|2|3|4|5|6) break ;;
+            0|'') return 0 ;;
+            *) warn '无效选项' ;;
+        esac
+    done
     gg_assert_managed "$config" "$state" || return 1
     case "$choice" in
         1|2)
@@ -1905,9 +1875,10 @@ action_manage_google() (
             while tag=$(choose_inbound "$config"); do
                 mode=$(choose_exit "$state" true) || continue
                 assign_binding "$state" "$tag" "$mode" || return 1
-                read -r -p '继续修改其他入站？[y/N] ' answer || return 1
-                [[ "$answer" =~ ^[Yy]$ ]] || break
-            done ;;
+                changed=true
+                confirm '继续修改其他入站？' || break
+            done
+            if ! $changed; then return 0; fi ;;
         4)
             outbound=$(choose_exit "$state") || return 1
             jq --arg id "$outbound" '.google.default=$id' "$state" > "$state.next" && atomic_mv "$state.next" "$state" || return 1 ;;
@@ -1931,8 +1902,7 @@ action_manage_google() (
     gg_render "$config" "$state" > "$work/rendered.json" || return 1
     binding_overview "$work/rendered.json" "$state" || return 1
     info '入站端口、客户端凭据和链接不变'
-    read -r -p '应用以上变更？[y/N] ' answer || return 1
-    [[ "$answer" =~ ^[Yy]$ ]] || return 0
+    confirm '应用以上变更？' || return 0
     apply_panel_config "$work/rendered.json" "$state" || return 1
     info '分流配置已更新，服务已就绪（未验证远端 SS 连通性）'
 )
@@ -1940,7 +1910,7 @@ action_manage_google() (
 action_manage_inbounds() (
     require_direct_deployment || return 1
     umask 077
-    local work config state plan mode choice tag answer type method sni port bound=false needs_cert=false
+    local work config state plan mode choice tag type method sni port bound=false needs_cert=false
     mode="${1:-menu}"
     work=$(mktemp -d "${CONFIG_PATH%/*}/.inbounds.XXXXXX") || return 1
     trap 'rm -rf -- "$work"' EXIT
@@ -1950,7 +1920,14 @@ action_manage_inbounds() (
         binding_overview "$config" "$state" || return 1
         printf '\n'
         printf '%s\n' '1) 新增入站' '2) 复制入站（新端口和凭据）' '3) 修改端口' '4) 删除入站' '5) 导出单个入站链接' '0) 返回'
-        read -r -p '选项 [0]：' choice || return 1
+        while :; do
+            read -r -p '选项 [0]：' choice || return 1
+            case "$choice" in
+                1|2|3|4|5) break ;;
+                0|'') return 0 ;;
+                *) warn '无效选项' ;;
+            esac
+        done
     else
         choice=1
     fi
@@ -1969,15 +1946,21 @@ action_manage_inbounds() (
                   else false end)
             ' "$config" >/dev/null; then err '暂不支持复制此入站形态（需要单用户和受支持的协议配置）'; return 1; fi
             if [ "$type" = shadowsocks ] && ! supported_ss_exit_method "$method"; then err '暂不支持复制该 SS 加密方式'; return 1; fi
-            append_plan "$config" "$plan" "$type" false "$method" "$sni" || return 1
+            append_plan "$config" "$plan" "$type" auto "$method" "$sni" || return 1
             jq --arg tag "$tag" '.[0].copy_from=$tag' "$plan" > "$plan.next" && atomic_mv "$plan.next" "$plan" || return 1 ;;
         3)
             tag=$(choose_inbound "$config") || return 1
             local old_port
-            old_port=$(jq -er --arg tag "$tag" 'first(.inbounds[]|select(.tag==$tag))|.listen_port' "$config") || return 1
-            read -r -p "新端口（当前 ${old_port}）[回车取消]：" port || return 1
-            if [ -z "$port" ] || [ "$port" = "$old_port" ]; then return 0; fi
-            valid_port "$port" || { err '端口必须在 1–65535 之间'; return 1; }
+            params=$(jq -er --arg tag "$tag" 'first(.inbounds[]|select(.tag==$tag)) | select(.listen_port != null) | [.type, .listen_port] | @tsv' "$config") || {
+                err '该入站没有可修改的监听端口'; return 1
+            }
+            IFS=$'\t' read -r type old_port <<< "$params" || return 1
+            while :; do
+                read -r -p "新端口（当前 ${old_port}）[回车取消]：" port || return 1
+                if [ -z "$port" ] || [ "$port" = "$old_port" ]; then return 0; fi
+                if valid_port "$port" && plan_port_free "$config" "$plan" "$type" "$port"; then break; fi
+                warn '端口无效或已被同一传输协议占用'
+            done
             printf '入站 %q 的端口：%s → %s\n' "$tag" "$old_port" "$port"
             jq --arg tag "$tag" --argjson port "$port" '
                 if ([.inbounds[] | select(.tag==$tag)]|length) != 1 then error("duplicate inbound tag")
@@ -2002,12 +1985,10 @@ action_manage_inbounds() (
             tag=$(choose_inbound "$config") || return 1
             multi_uri_lines "$config" "$state" "$tag"
             return $? ;;
-        *) return 0 ;;
     esac
     if [[ "$choice" = 1 || "$choice" = 2 ]]; then
         if jq -e '.google.default != ""' "$state" >/dev/null; then
-            read -r -p '新增入站使用默认分流出口？[Y/n] ' answer || return 1
-            if [[ ! "$answer" =~ ^[Nn]$ ]]; then
+            if confirm '新增入站使用默认分流出口？' y; then
                 gg_assert_managed "$config" "$state" || return 1
                 jq --slurpfile p "$plan" '.google.bindings += ($p[0] | map({key:.tag,value:"default"}) | from_entries)' \
                     "$state" > "$state.next" && atomic_mv "$state.next" "$state" || return 1
@@ -2018,8 +1999,7 @@ action_manage_inbounds() (
         if $bound; then info '新增入站继承默认分流出口'; else info '新增入站不添加 Google / Gemini 分流绑定'; fi
         if jq -e 'any(.[]; (.copy_from == null) and (.type == "hysteria2" or .type == "tuic"))' "$plan" >/dev/null; then needs_cert=true; fi
     fi
-    read -r -p '应用以上变更？[y/N] ' answer || return 1
-    [[ "$answer" =~ ^[Yy]$ ]] || return 0
+    confirm '应用以上变更？' || return 0
     realize_plan "$config" "$state" "$plan" || return 1
     if $bound; then gg_render "$config" "$state" > "$config.next" && atomic_mv "$config.next" "$config" || return 1; fi
     apply_panel_config "$config" "$state" "$needs_cert" || return 1
@@ -2108,7 +2088,7 @@ prepare_update_package() {
 restore_update_package() {
     local package="$1" restored
     case "$OS" in
-        alpine) apk add --no-cache --repository=https://dl-cdn.alpinelinux.org/alpine/edge/community "$package" || return 1 ;;
+        alpine) apk add --no-cache --repository="${ALPINE_EDGE_REPO:-https://dl-cdn.alpinelinux.org/alpine/edge/community}" "$package" || return 1 ;;
         debian) DEBIAN_FRONTEND=noninteractive dpkg --force-confdef --force-confold -i "$package" || return 1 ;;
         redhat) rpm -U --oldpackage --replacepkgs --nosignature "$package" || return 1 ;;
         *) return 1 ;;
@@ -2180,7 +2160,7 @@ action_update() (
     case "$OS" in
         alpine)
             : > "$snapshot/.package-started" || return 1
-            if ! apk fix --no-cache --upgrade --repository=https://dl-cdn.alpinelinux.org/alpine/edge/community sing-box; then
+            if ! apk fix --no-cache --upgrade --repository="${ALPINE_EDGE_REPO:-https://dl-cdn.alpinelinux.org/alpine/edge/community}" sing-box; then
                 err "更新 sing-box 失败"
                 return 1
             fi
@@ -2211,9 +2191,8 @@ action_update() (
 
 # 卸载
 action_uninstall() {
-    local confirm unit_path
-    read -r -p "确认卸载 sing-box 并删除配置?(y/N): " confirm || return 1
-    if ! [[ "$confirm" =~ ^[Yy]$ ]]; then info "已取消"; return 1; fi
+    local unit_path
+    confirm "确认卸载 sing-box 并删除配置？" || { info "已取消"; return 1; }
 
     info "正在卸载..."
     if service_is_active && ! service_stop; then err "停止服务失败，未删除配置"; return 1; fi
@@ -2255,21 +2234,25 @@ action_uninstall() {
 
 # 补装落地机 SS：先校验候选配置，只有端口实际就绪才继续生成线路机脚本。
 add_landing_ss() (
-    local answer port password candidate
-    read -r -p "未启用 SS，现在为线路机补装 SS 入站？[y/N] " answer || return 1
-    if ! [[ "$answer" =~ ^[Yy]$ ]]; then info "已取消"; return 1; fi
-    read -r -p "请输入 SS 端口(留空则随机 10000-60000): " port || return 1
-    port=${port:-$(rand_port)}
-    if ! valid_port "$port"; then err "端口必须是 1–65535 之间的整数"; return 1; fi
+    local port password candidate work tag n=1
+    confirm "未启用 SS，现在为线路机补装 SS 入站？" || { info "已取消"; return 1; }
+    work=$(mktemp -d "${CONFIG_PATH%/*}/.ss.XXXXXX") || return 1
+    trap 'rm -rf -- "$work"' EXIT
+    printf '[]\n' > "$work/plan.json" || return 1
+    port=$(choose_plan_port "$CONFIG_PATH" "$work/plan.json" shadowsocks true) || return 1
+    tag="ss-in"
+    while jq -e --arg tag "$tag" 'any(.inbounds[]?; .tag == $tag)' "$CONFIG_PATH" >/dev/null; do
+        tag="ss-$n"
+        ((n+=1))
+    done
     password=$(rand_pass) || return 1
-    candidate=$(mktemp "${CONFIG_PATH}.ss.XXXXXX") || return 1
-    trap 'rm -f -- "$candidate"' EXIT
-    jq --argjson port "$port" --rawfile password /dev/stdin '
+    candidate="$work/config.json"
+    jq --argjson port "$port" --arg tag "$tag" --rawfile password /dev/stdin '
         .inbounds += [{type:"shadowsocks", listen:"::", listen_port:$port, method:"2022-blake3-aes-128-gcm",
-                       password:($password | rtrimstr("\n")), tag:"ss-in"}]
+                       password:($password | rtrimstr("\n")), tag:$tag}]
     ' "$CONFIG_PATH" > "$candidate" <<< "$password" || return 1
     apply_panel_config "$candidate" || return 1
-    info "落地机 SS 入站已就绪，端口: $port"
+    info "落地机 SS 入站已就绪，tag: $tag，端口: $port"
 )
 
 # 生成带凭据的私有脚本，不在终端打印内容。
@@ -2293,9 +2276,9 @@ action_generate_relay() (
     host=$(jq -r '.host' "$view_state") || return 1
     rm -f -- "$view_state" || return 1
     trap - EXIT
-    if [ -z "$host" ]; then host=$(get_public_ip) || return 1; fi
+    if [ -z "$host" ]; then host=$(get_public_ip 2>/dev/null || true); fi
     case "$host" in \[*\]) host=${host:1:${#host}-2} ;; esac
-    if [ "$host" = YOUR_SERVER_IP ] || ! [[ "$host" =~ ^[[:alnum:].:_%-]+$ ]] || ! valid_port "$SS_PORT" \
+    if [ -z "$host" ] || ! [[ "$host" =~ ^[[:alnum:].:_%-]+$ ]] || ! valid_port "$SS_PORT" \
         || [ -z "$SS_PSK" ] || [ -z "$SS_METHOD" ]; then
         err "落地机的地址、端口、加密方式或密码缺失，请检查配置"
         return 1
@@ -2308,26 +2291,17 @@ action_generate_relay() (
         printf '%s\n' '#!/usr/bin/env bash'
         printf 'LANDING_HOST=%q\nLANDING_PORT=%q\nLANDING_METHOD=%q\nLANDING_PASSWORD=%q\nRELAY_SNI=%q\n' \
             "$host" "$SS_PORT" "$SS_METHOD" "$SS_PSK" "${REALITY_SNI:-addons.mozilla.org}"
-        declare -f with_config_lock install_official_package
         print_service_helpers
         cat <<'RELAY_EOF'
 set -euo pipefail
 
-info() { echo -e "\033[1;34m[INFO]\033[0m $*"; }
-warn() { echo -e "\033[1;33m[WARN]\033[0m $*"; }
-err()  { echo -e "\033[1;31m[ERR]\033[0m $*" >&2; }
-
 if [ "$(id -u)" != 0 ]; then err "必须以 root 运行"; exit 1; fi
 
-. /etc/os-release 2>/dev/null || true
-case " ${ID:-} ${ID_LIKE:-} " in
-    *alpine*) OS=alpine ;;
-    *debian*|*ubuntu*) OS=debian ;;
-    *centos*|*rhel*|*fedora*) OS=redhat ;;
-    *) err "不支持的系统"; exit 1 ;;
-esac
+detect_os
+if [ "$OS" = unknown ]; then err "不支持的系统"; exit 1; fi
 CONFIG_PATH=/etc/sing-box/config.json
 SERVICE_NAME=sing-box
+ALPINE_EDGE_REPO="https://dl-cdn.alpinelinux.org/alpine/edge/community"
 if [ "$OS" = alpine ]; then SERVICE_PATH=/etc/init.d/sing-box; else SERVICE_PATH=/etc/systemd/system/sing-box.service; fi
 
 # 先检查目标机角色：不覆盖任何非线路机配置。
@@ -2361,12 +2335,17 @@ deploy_relay() (
     local was_running=false service_changed=false applying=false committed=false answer
     check_relay_target || return 1
     if [ -f "$CONFIG_PATH" ]; then
-        read -r -p "检测到已有线路机配置，是否替换并重新生成客户端链接？[y/N] " answer || return 1
-        if ! [[ "$answer" =~ ^[Yy]$ ]]; then info "已取消"; return 0; fi
+        confirm "检测到已有线路机配置，是否替换并重新生成客户端链接？" || { info "已取消"; return 0; }
     fi
-    read -r -p "请输入线路机监听端口(留空随机 20000-65000): " port || return 1
-    port=${port:-$(shuf -i 20000-65000 -n 1 2>/dev/null || echo 20443)}
-    if ! valid_port "$port"; then err "端口必须是 1–65535 之间的整数"; return 1; fi
+    while :; do
+        read -r -p "请输入线路机监听端口(留空随机 20000-65000): " port || return 1
+        if [ -z "$port" ]; then
+            port=$(shuf -i 20000-65000 -n 1 2>/dev/null) || port=$((RANDOM % 45001 + 20000))
+            break
+        fi
+        if valid_port "$port"; then break; fi
+        warn "端口必须是 1–65535 之间的整数"
+    done
 
     mkdir -p "$(dirname "$CONFIG_PATH")" || return 1
     uri_file="$(dirname "$CONFIG_PATH")/relay_uri.txt"
@@ -2397,7 +2376,7 @@ deploy_relay() (
     if ! command -v sing-box >/dev/null 2>&1; then
         if [ "$OS" = alpine ]; then
             : > "$snapshot/.package-started" || return 1
-            apk add --no-cache --repository=https://dl-cdn.alpinelinux.org/alpine/edge/community sing-box || return 1
+            apk add --no-cache --repository="${ALPINE_EDGE_REPO:-https://dl-cdn.alpinelinux.org/alpine/edge/community}" sing-box || return 1
         else
             install_official_package "$snapshot/.package-started" || return 1
         fi
@@ -2419,12 +2398,7 @@ deploy_relay() (
         err "线路机配置校验失败"
         return 1
     fi
-    host=''
-    for url in "https://api.ipify.org" "https://api64.ipify.org" "https://ipinfo.io/ip" "https://ifconfig.me" "https://icanhazip.com"; do
-        host=$(curl -fsS --connect-timeout 3 --max-time 5 "$url" 2>/dev/null | tr -d '[:space:]' || true)
-        if [ -n "$host" ] && valid_ip "$host"; then break; fi
-        host=''
-    done
+    host=$(get_public_ip 2>/dev/null || true)
     if [ -z "$host" ]; then
         host=YOUR_RELAY_IP
         warn "无法获取线路机公网地址，使用链接前请手动替换 $host"
@@ -2485,7 +2459,7 @@ while :; do
         7) service_status || true ;;
         8) with_config_lock action_update || true ;;
         9) with_config_lock action_generate_relay || true ;;
-        10) action_view_config ;;
+        10) printf '%s\n' "$CONFIG_PATH" ;;
         11) with_config_lock action_edit_config || true ;;
         12) if with_config_lock action_uninstall; then break; fi ;;
         0|'') break ;;
