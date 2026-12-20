@@ -1579,7 +1579,7 @@ prepare_fresh_configuration() (
     mkdir -p -- "${CONFIG_PATH%/*}" || return 1
     FRESH_WORK=$(mktemp -d "${CONFIG_PATH%/*}/.fresh.XXXXXX") || return 1
     trap 'rm -rf -- "$FRESH_WORK"' EXIT
-    jq -n '{log:{level:"info",timestamp:true},ntp:{enabled:true,server:"time.apple.com",server_port:123,interval:"30m"},inbounds:[],outbounds:[{type:"direct",tag:"direct-out"}]}' \
+    jq -n '{log:{level:"warn",timestamp:true},ntp:{enabled:true,server:"time.apple.com",server_port:123,interval:"30m"},inbounds:[],outbounds:[{type:"direct",tag:"direct-out"}]}' \
         > "$FRESH_WORK/config.json" || return 1
     printf '[]\n' > "$FRESH_WORK/plan.json" || return 1
 
@@ -2977,7 +2977,7 @@ build_relay_config() {
     jq -n --arg host "$LANDING_HOST" --argjson landing_port "$LANDING_PORT" --arg method "$LANDING_METHOD" \
         --rawfile credentials /dev/stdin --argjson listen_port "$1" --arg sni "$RELAY_SNI" --arg short_id "$4" '
         ($credentials | rtrimstr("\n") | split("\n")) as $secret
-        | {log:{level:"info",timestamp:true}, dns:{servers:[{type:"local",tag:"system-dns"}],final:"system-dns"},
+        | {log:{level:"warn",timestamp:true}, dns:{servers:[{type:"local",tag:"system-dns"}],final:"system-dns"},
            inbounds:[{type:"vless",tag:"vless-in",listen:"::",listen_port:$listen_port,
              users:[{uuid:$secret[0],flow:"xtls-rprx-vision"}],
              tls:{enabled:true,server_name:$sni,reality:{enabled:true,handshake:{server:$sni,server_port:443},
